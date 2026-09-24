@@ -13,10 +13,12 @@ import { codexVersionRequirementMessage, parseCodexCliVersion, versionMeetsMinim
 export class SummarizerSdkError extends Error {
     subtype;
     sessionId;
-    constructor(subtype, sessionId) {
+    resultText;
+    constructor(subtype, sessionId, resultText) {
         super(`Summarizer SDK error: ${subtype}${sessionId ? ` (session ${sessionId})` : ''}`);
         this.subtype = subtype;
         this.sessionId = sessionId;
+        this.resultText = resultText;
         this.name = 'SummarizerSdkError';
     }
 }
@@ -26,6 +28,17 @@ export class SummarizerSdkError extends Error {
  */
 export function isResumeFailure(error) {
     return error instanceof SummarizerSdkError && error.subtype === 'error_during_execution';
+}
+/**
+ * True when resume failed because the resumed session exceeds the model context
+ * window (the SDK returns `is_error: true`, `subtype: "success"`,
+ * `result: "Prompt is too long"`). Subagent conversations resume their giant
+ * parent session, so this is the common case — also a trigger for the
+ * non-resume text fallback in summarizeConversation.
+ */
+export function isContextOverflowFailure(error) {
+    return error instanceof SummarizerSdkError
+        && (error.resultText ?? '').toLowerCase().includes('prompt is too long');
 }
 /**
  * Get API environment overrides for summarization calls.
@@ -148,7 +161,8 @@ async function callClaude(prompt, sessionId, useFallback = false, cwd) {
         if (message && typeof message === 'object' && 'type' in message && message.type === 'result') {
             // Throw on is_error — otherwise we return `message.result` (undefined) and the SDK's later iterator throw never fires.
             if (message.is_error) {
-                throw new SummarizerSdkError(message.subtype || 'unknown', message.session_id);
+                const errResult = message.result;
+                throw new SummarizerSdkError(message.subtype || 'unknown', message.session_id, typeof errResult === 'string' ? errResult : undefined);
             }
             const result = message.result;
             // Check if result is an API error (SDK returns errors as result strings)
@@ -455,8 +469,11 @@ ${conversationText}`;
             return extractSummary(result);
         }
         catch (error) {
-            // Resume fails when the session's cwd doesn't exist on disk — retry without resume and feed the conversation text directly.
-            if (claudeSessionId && isResumeFailure(error)) {
+            // Resume fails when the session's cwd doesn't exist on disk, or when the
+            // resumed session (e.g. a subagent's huge parent) overflows the context
+            // window ("Prompt is too long"). Either way, retry without resume and feed
+            // the conversation's own text directly.
+            if (claudeSessionId && (isResumeFailure(error) || isContextOverflowFailure(error))) {
                 console.log(`    resume failed for ${claudeSessionId} (${error.message}); retrying without resume`);
                 const fullPrompt = prompt + '\n\n' + formatConversationText(exchanges);
                 const result = await callClaude(fullPrompt);

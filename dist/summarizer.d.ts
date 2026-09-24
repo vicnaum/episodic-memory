@@ -7,13 +7,22 @@ import { ConversationExchange } from './types.js';
 export declare class SummarizerSdkError extends Error {
     readonly subtype: string;
     readonly sessionId?: string | undefined;
-    constructor(subtype: string, sessionId?: string | undefined);
+    readonly resultText?: string | undefined;
+    constructor(subtype: string, sessionId?: string | undefined, resultText?: string | undefined);
 }
 /**
  * True when the SDK's reported failure subtype indicates resume couldn't find
  * the session — the trigger for the non-resume fallback in summarizeConversation.
  */
 export declare function isResumeFailure(error: unknown): boolean;
+/**
+ * True when resume failed because the resumed session exceeds the model context
+ * window (the SDK returns `is_error: true`, `subtype: "success"`,
+ * `result: "Prompt is too long"`). Subagent conversations resume their giant
+ * parent session, so this is the common case — also a trigger for the
+ * non-resume text fallback in summarizeConversation.
+ */
+export declare function isContextOverflowFailure(error: unknown): boolean;
 export interface CodexSummarizerCommand {
     command: string;
     args: string[];
