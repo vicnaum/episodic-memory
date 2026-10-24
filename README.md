@@ -68,6 +68,7 @@ install/enable it from `/plugins`:
 ```bash
 npm run build
 codex features enable plugin_hooks
+npm run package:codex
 codex plugin marketplace add /path/to/episodic-memory
 ```
 

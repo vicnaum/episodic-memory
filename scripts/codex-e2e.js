@@ -59,7 +59,7 @@ function copyPlugin(dest) {
     filter: source => {
       const relative = path.relative(REPO_ROOT, source);
       if (!relative) return true;
-      return !relative.split(path.sep).includes('.git');
+      return !relative.split(path.sep).some(part => part === '.git' || part === 'node_modules');
     },
   });
 }
@@ -110,11 +110,13 @@ enabled = true
 }
 
 function appendHookTrust(codexHome, hook) {
+  const [declarationHash, contentHash] = hook.currentHash.split('/');
   fs.appendFileSync(
     path.join(codexHome, 'config.toml'),
     `
 [hooks.state."${hook.key}"]
-trusted_hash = "${hook.currentHash}"
+trusted_hash = "${declarationHash}"
+${contentHash ? `trusted_content_hash = "${contentHash}"\n` : ''}
 `,
     'utf-8'
   );
@@ -307,6 +309,8 @@ async function main() {
     EPISODIC_MEMORY_CONFIG_DIR: memoryDir,
     CLAUDE_CONFIG_DIR: claudeDir,
   };
+
+  run(process.execPath, [path.join(pluginRoot, 'cli', 'codex-runtime.js'), 'setup'], { env });
 
   const hook = await discoverPluginHook(env, workspace);
   appendHookTrust(codexHome, hook);

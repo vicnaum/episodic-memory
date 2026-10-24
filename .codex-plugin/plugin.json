@@ -1,6 +1,6 @@
 {
   "name": "episodic-memory",
-  "version": "1.6.0",
+  "version": "1.6.1-local.2",
   "description": "Semantic search for Claude Code and Codex conversations. Remember past discussions, decisions, and patterns.",
   "author": {
     "name": "Jesse Vincent",
@@ -17,8 +17,8 @@
     "episodic"
   ],
   "skills": "./skills/",
-  "hooks": "./hooks/hooks.json",
-  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/codex.json",
+  "mcpServers": "./.codex-mcp.json",
   "interface": {
     "displayName": "Episodic Memory",
     "shortDescription": "Cross-harness conversation memory for Claude Code and Codex",

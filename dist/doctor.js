@@ -7,6 +7,8 @@ function parseFeatureState(featuresOutput, feature) {
     if (!line) {
         return undefined;
     }
+    if (line.split(/\s+/).includes('removed'))
+        return undefined;
     const lastColumn = line.split(/\s+/).at(-1);
     if (lastColumn === 'true')
         return true;
@@ -41,7 +43,9 @@ function formatHookTrustState(hookTrustState) {
 export function buildCodexDoctorReport(inputs) {
     const version = parseCodexCliVersion(inputs.codexVersionOutput);
     const versionOk = version !== undefined && versionMeetsMinimum(version);
-    const pluginHooksEnabled = parseFeatureState(inputs.featuresOutput, 'plugin_hooks');
+    const legacyPluginHooks = parseFeatureState(inputs.featuresOutput, 'plugin_hooks');
+    const pluginHooksEnabled = legacyPluginHooks ?? parseFeatureState(inputs.featuresOutput, 'hooks');
+    const hookFeature = legacyPluginHooks === undefined ? 'hooks' : 'plugin_hooks';
     const pluginsEnabled = parseFeatureState(inputs.featuresOutput, 'plugins');
     const mcpState = parseMcpState(inputs.mcpListOutput);
     const issues = [];
@@ -52,7 +56,7 @@ export function buildCodexDoctorReport(inputs) {
         issues.push('Codex plugins are disabled; run codex features enable plugins.');
     }
     if (pluginHooksEnabled !== true) {
-        issues.push('Codex plugin hooks are not enabled; run codex features enable plugin_hooks.');
+        issues.push(`Codex plugin hooks are not enabled; run codex features enable ${hookFeature}.`);
     }
     if (!inputs.sessionsDirExists) {
         issues.push('Codex sessions directory does not exist yet; start at least one Codex session.');

@@ -18,8 +18,8 @@ describe('Codex plugin packaging', () => {
     expect(manifest.name).toBe('episodic-memory');
     expect(manifest.version).toBe(readJson('package.json').version);
     expect(manifest.skills).toBe('./skills/');
-    expect(manifest.hooks).toBe('./hooks/hooks.json');
-    expect(manifest.mcpServers).toBe('./.mcp.json');
+    expect(manifest.hooks).toBe('./hooks/codex.json');
+    expect(manifest.mcpServers).toBe('./.codex-mcp.json');
     expect(manifest.interface.displayName).toBe('Episodic Memory');
     expect(manifest.interface.shortDescription).toContain('conversation memory');
   });
@@ -28,12 +28,12 @@ describe('Codex plugin packaging', () => {
     const mcpPath = join(REPO_ROOT, '.mcp.json');
     expect(existsSync(mcpPath)).toBe(true);
 
-    const mcp = readJson('.mcp.json');
+    const mcp = readJson('.codex-mcp.json');
     expect(mcp).toEqual({
       mcpServers: {
         'episodic-memory': {
           command: 'node',
-          args: ['./cli/mcp-server-wrapper.js'],
+          args: ['./cli/codex-runtime.js', 'mcp'],
           cwd: '.',
           env_vars: [
             'EPISODIC_MEMORY_CONFIG_DIR',
@@ -56,8 +56,8 @@ describe('Codex plugin packaging', () => {
     expect(marketplace.plugins).toContainEqual({
       name: 'episodic-memory',
       source: {
-        source: 'url',
-        url: './'
+        source: 'local',
+        path: './tmp/codex-plugin'
       },
       policy: {
         installation: 'AVAILABLE',

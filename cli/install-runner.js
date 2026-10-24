@@ -126,14 +126,14 @@ export async function waitForInstallLock(pluginRoot, { pollMs = 250, timeoutMs =
  * tests can exercise it directly without sending a real signal to the test
  * process.
  */
-export function runNpmInstall(pluginRoot, { spawn = defaultSpawn, lockHandle } = {}) {
+export function runNpmInstall(pluginRoot, { spawn = defaultSpawn, lockHandle, args = ['install', '--no-audit', '--no-fund'] } = {}) {
   const isWindows = process.platform === 'win32';
   const npmCommand = isWindows ? 'npm.cmd' : 'npm';
 
   console.error('Installing episodic-memory dependencies (first run only)...');
   console.error('This may take 30-60 seconds...');
 
-  const child = spawn(npmCommand, ['install', '--no-audit', '--no-fund'], {
+  const child = spawn(npmCommand, args, {
     cwd: pluginRoot,
     stdio: ['ignore', 'pipe', 'pipe'],
     shell: isWindows, // On Windows, we need shell: true to find npm.cmd
@@ -212,7 +212,7 @@ export function runNpmInstall(pluginRoot, { spawn = defaultSpawn, lockHandle } =
         resolve();
       } else {
         console.error('ERROR: Failed to install dependencies.');
-        console.error(`Please run manually: cd "${pluginRoot}" && npm install`);
+        console.error(`Please run manually: cd "${pluginRoot}" && npm ${args.join(' ')}`);
         reject(new Error(`npm install failed with exit code ${code}`));
       }
     });

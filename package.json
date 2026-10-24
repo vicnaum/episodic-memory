@@ -1,6 +1,6 @@
 {
   "name": "episodic-memory",
-  "version": "1.6.0",
+  "version": "1.6.1-local.2",
   "description": "Semantic search for Claude Code, Codex, and opencode conversations",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -33,6 +33,7 @@
     "generate-version": "node scripts/generate-version.js",
     "prebuild": "npm run generate-version",
     "build": "tsc && npm run bundle",
+    "package:codex": "node scripts/package-codex.js",
     "bundle": "esbuild src/mcp-server.ts --bundle --platform=node --format=esm --outfile=dist/mcp-server.js --external:fsevents --external:@anthropic-ai/claude-agent-sdk --external:sharp --external:onnxruntime-node --external:better-sqlite3 --external:@huggingface/transformers --external:sqlite-vec --external:proper-lockfile",
     "postinstall": "node scripts/postinstall.js",
     "pretest": "npm run generate-version",
@@ -58,7 +59,7 @@
   "type": "module",
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.126",
-    "@huggingface/transformers": "^4.2.0",
+    "@huggingface/transformers": "4.2.0",
     "@modelcontextprotocol/sdk": "^1.20.0",
     "better-sqlite3": "^12.4.1",
     "marked": "^16.4.0",

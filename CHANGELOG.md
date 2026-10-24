@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1-local.2] - 2026-10-24
+
+### Fixed
+
+- Codex 0.164 hook verification no longer encounters npm executable symlinks.
+  The Codex MCP server and hook share an external runtime, installed from the
+  committed lockfile; npm dependencies and embedding model downloads do not
+  change the approved plugin bundle.
+- Pin Transformers to 4.2.0 to avoid the unresolved `onnxruntime-common` import
+  in the drifted 4.3.1 installation.
+- The Codex doctor recognizes the current `hooks` feature instead of reporting
+  hooks disabled because the removed `plugin_hooks` flag is false.
+
 ## [1.6.0] - 2026-09-08
 
 Adds a fifth conversation source, an off switch for automatic syncing, and two fixes for real-world resource problems.

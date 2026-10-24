@@ -7,8 +7,8 @@
     {
       "name": "episodic-memory",
       "source": {
-        "source": "url",
-        "url": "./"
+        "source": "local",
+        "path": "./tmp/codex-plugin"
       },
       "policy": {
         "installation": "AVAILABLE",

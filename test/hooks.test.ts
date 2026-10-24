@@ -21,4 +21,11 @@ describe('plugin hook configuration', () => {
 
     expect(handler.async).toBeUndefined();
   });
+
+  it('runs the Codex hook through the external runtime used by its MCP server', () => {
+    const hooks = JSON.parse(readFileSync(new URL('../hooks/codex.json', import.meta.url), 'utf-8'));
+    expect(hooks.hooks.SessionStart[0].hooks[0].command)
+      .toBe('node "${PLUGIN_ROOT}/cli/codex-runtime.js" sync --background');
+    expect(hooks.hooks.SessionStart[0].hooks[0].async).toBeUndefined();
+  });
 });

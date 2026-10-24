@@ -16,10 +16,15 @@ Install the plugin through the normal Codex plugin workflow or a marketplace ent
 
 ```bash
 npm run build
+npm run package:codex
 codex plugin marketplace add /path/to/episodic-memory
 ```
 
 Then start Codex, open `/plugins`, and install/enable `episodic-memory` from `Episodic Memory Dev`.
+
+Run `npm run package:codex` again after changing the source. The local
+marketplace installs the clean export in `tmp/codex-plugin`, so developer
+dependencies and caches are not copied into the plugin.
 
 Enable plugin hooks:
 
@@ -43,6 +48,38 @@ trusted_hash = "sha256:..."
 ```
 
 If the plugin changes the hook command or normalized hook config, Codex marks the hook modified and requires review again.
+
+### Codex 0.164 and later
+
+Current Codex uses the `hooks` feature; `plugin_hooks` is listed as removed.
+Use `codex features enable hooks` on these versions. The doctor recognizes both
+the current flag and the older plugin-specific flag.
+
+Codex now fingerprints the complete plugin bundle before running an approved
+hook. npm's `node_modules/.bin` symlinks inside a plugin cause an
+`unsupported plugin entry type` error. Downloads into the bundle can also
+invalidate its approval.
+
+The Codex hook and MCP server use `cli/codex-runtime.js`. It copies the runtime
+code into `$EPISODIC_MEMORY_CONFIG_DIR/plugin-runtimes/<content-hash>` (by
+default `~/.config/superpowers/plugin-runtimes/`) and installs the committed
+lockfile there with `npm ci --omit=dev`. Dependencies and embedding model
+downloads stay outside the approved plugin. The hash includes runtime source,
+the lockfile, platform, architecture, and Node's native module ABI. Hook and MCP
+startup share an installation lock. A failed install is retried on the next
+launch.
+
+To prepare dependencies before the MCP connection or hook timeout starts, run
+this once from the installed plugin directory:
+
+```bash
+node cli/codex-runtime.js setup
+```
+
+After upgrading from an older installation, install the updated plugin and
+review/trust its new hook in `/hooks`. Do not copy `node_modules` into the
+plugin bundle. Existing sessions with the old MCP process need to be restarted
+to load the repaired server.
 
 ## Verify
 

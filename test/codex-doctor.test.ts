@@ -3,6 +3,21 @@ import { trustStateFromHooksList } from '../src/codex-hook-trust.js';
 import { buildCodexDoctorReport } from '../src/doctor.js';
 
 describe('Codex doctor report', () => {
+  it.each([true, false])('uses the current hooks feature when plugin_hooks is removed (hooks=%s)', enabled => {
+    const report = buildCodexDoctorReport({
+      codexVersionOutput: 'codex-cli 0.164.0',
+      featuresOutput: `hooks stable ${enabled}\nplugin_hooks removed false\nplugins stable true\n`,
+      mcpListOutput: 'episodic-memory node ./cli/codex-runtime.js mcp enabled',
+      codexHome: '/tmp/codex-home',
+      sessionsDirExists: true,
+      logPath: '/tmp/memory.log',
+      dbPath: '/tmp/memory.sqlite',
+      hookTrustState: 'trusted',
+    });
+    expect(report.ok).toBe(enabled);
+    if (!enabled) expect(report.text).toContain('codex features enable hooks.');
+  });
+
   it('reports the production support floor, plugin hook state, MCP state, and log path', () => {
     const report = buildCodexDoctorReport({
       codexVersionOutput: 'codex-cli 0.130.0',
