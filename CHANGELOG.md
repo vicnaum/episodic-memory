@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Native database installs now use the N-API-based `better-sqlite3` 13.x line, so switching Node versions no longer leaves an ABI-specific binding behind. This also avoids a Node 24.19-24.21 cleanup-hook crash caused by rebuilding the old 12.x addon from source. Install verification now performs a real sqlite-vec write and nearest-neighbor query, and the MCP integration test covers text search, vector search, and reading the returned archive.
 
+## [1.6.1-local.3] - 2026-12-15
+
+### Changed
+
+- The conversation archive no longer doubles the disk space of your transcripts
+  on macOS. Archive copies are now APFS clones (`cp -c`): a 500 MB transcript
+  archived this way uses 0 MB extra until one side changes. Node's own
+  `COPYFILE_FICLONE` flag does not clone on macOS (it made full 500 MB copies),
+  so it is no longer relied on there. Linux btrfs/XFS still clone via that flag;
+  other filesystems and Windows make a regular copy as before.
+- Merged upstream fixes through #213 (summarizer treats transcripts as data,
+  subagent summaries no longer resume the parent session, no orphan `.tmp`
+  archive copies, better-sqlite3 13 on N-API, OMP session indexing, Windows fixes).
+
 ## [1.6.1-local.2] - 2026-10-24
 
 ### Fixed
