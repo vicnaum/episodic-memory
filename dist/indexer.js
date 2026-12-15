@@ -22,7 +22,18 @@ async function processBatch(items, processor, concurrency) {
     }
     return results;
 }
-function sessionIdForSummary(exchanges) {
+/**
+ * Session ID to resume when summarizing. A subagent transcript
+ * (`<parent>/subagents/agent-<hex>.jsonl`) stamps every line with the PARENT
+ * session's ID and `isSidechain: true`; resuming that ID summarizes the
+ * parent, not the subagent. Return undefined so the summarizer reads the
+ * transcript text instead, matching sync's extractSessionIdFromPath(), which
+ * finds no session ID in an `agent-<hex>` filename.
+ */
+export function sessionIdForSummary(exchanges) {
+    if (exchanges.some(exchange => exchange.isSidechain)) {
+        return undefined;
+    }
     return exchanges.find(exchange => exchange.sessionId)?.sessionId;
 }
 export async function indexConversations(limitToProject, maxConversations, concurrency = 1, noSummaries = false) {
@@ -76,7 +87,8 @@ export async function indexConversations(limitToProject, maxConversations, concu
                     // Copy to archive (ensure parent dirs exist for subagent files)
                     if (!fs.existsSync(archivePath)) {
                         fs.mkdirSync(path.dirname(archivePath), { recursive: true });
-                        fs.copyFileSync(sourcePath, archivePath);
+                        // Clone on APFS (zero extra space, independent file); falls back to a copy elsewhere.
+                        fs.copyFileSync(sourcePath, archivePath, fs.constants.COPYFILE_FICLONE);
                         console.log(`  Archived: ${file}`);
                     }
                     // Parse conversation
@@ -189,7 +201,8 @@ export async function indexSession(sessionId, concurrency = 1, noSummaries = fal
                 try {
                     if (!fs.existsSync(archivePath)) {
                         fs.mkdirSync(path.dirname(archivePath), { recursive: true });
-                        fs.copyFileSync(sourcePath, archivePath);
+                        // Clone on APFS (zero extra space, independent file); falls back to a copy elsewhere.
+                        fs.copyFileSync(sourcePath, archivePath, fs.constants.COPYFILE_FICLONE);
                     }
                     exchanges = await parseConversation(sourcePath, project, archivePath);
                 }
@@ -285,7 +298,8 @@ export async function indexUnprocessed(concurrency = 1, noSummaries = false) {
                     fs.mkdirSync(path.dirname(archivePath), { recursive: true });
                     // Refresh the archive when the source may have grown beyond what we've seen.
                     if (!fs.existsSync(archivePath) || maxIndexedLine > 0) {
-                        fs.copyFileSync(sourcePath, archivePath);
+                        // Clone on APFS (zero extra space, independent file); falls back to a copy elsewhere.
+                        fs.copyFileSync(sourcePath, archivePath, fs.constants.COPYFILE_FICLONE);
                     }
                     // Parse and filter to exchanges past the high-water mark
                     const exchanges = await parseConversation(sourcePath, project, archivePath);

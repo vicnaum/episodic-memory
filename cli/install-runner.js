@@ -126,13 +126,17 @@ export async function waitForInstallLock(pluginRoot, { pollMs = 250, timeoutMs =
  * tests can exercise it directly without sending a real signal to the test
  * process.
  */
-export function runNpmInstall(pluginRoot, { spawn = defaultSpawn, lockHandle, args = ['install', '--no-audit', '--no-fund'] } = {}) {
+export function runNpmInstall(pluginRoot, { spawn = defaultSpawn, lockHandle, args = ['install', '--omit=dev', '--no-audit', '--no-fund'] } = {}) {
   const isWindows = process.platform === 'win32';
   const npmCommand = isWindows ? 'npm.cmd' : 'npm';
 
   console.error('Installing episodic-memory dependencies (first run only)...');
   console.error('This may take 30-60 seconds...');
 
+  // --omit=dev: the plugin runs prebuilt dist/, so dev tooling (tsx, esbuild,
+  // vitest, typescript) is never loaded at runtime. Skipping it makes this
+  // install smaller and faster, and drops native postinstall steps (esbuild's
+  // binary check) that can fail the whole install (#203).
   const child = spawn(npmCommand, args, {
     cwd: pluginRoot,
     stdio: ['ignore', 'pipe', 'pipe'],
