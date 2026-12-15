@@ -116,7 +116,8 @@ export async function indexConversations(
         // Copy to archive (ensure parent dirs exist for subagent files)
         if (!fs.existsSync(archivePath)) {
           fs.mkdirSync(path.dirname(archivePath), { recursive: true });
-          fs.copyFileSync(sourcePath, archivePath);
+          // Clone on APFS (zero extra space, independent file); falls back to a copy elsewhere.
+          fs.copyFileSync(sourcePath, archivePath, fs.constants.COPYFILE_FICLONE);
           console.log(`  Archived: ${file}`);
         }
 
@@ -248,7 +249,8 @@ export async function indexSession(sessionId: string, concurrency: number = 1, n
       try {
         if (!fs.existsSync(archivePath)) {
           fs.mkdirSync(path.dirname(archivePath), { recursive: true });
-          fs.copyFileSync(sourcePath, archivePath);
+          // Clone on APFS (zero extra space, independent file); falls back to a copy elsewhere.
+          fs.copyFileSync(sourcePath, archivePath, fs.constants.COPYFILE_FICLONE);
         }
         exchanges = await parseConversation(sourcePath, project, archivePath);
       } catch (error) {
@@ -367,7 +369,8 @@ export async function indexUnprocessed(concurrency: number = 1, noSummaries: boo
 
         // Refresh the archive when the source may have grown beyond what we've seen.
         if (!fs.existsSync(archivePath) || maxIndexedLine > 0) {
-          fs.copyFileSync(sourcePath, archivePath);
+          // Clone on APFS (zero extra space, independent file); falls back to a copy elsewhere.
+          fs.copyFileSync(sourcePath, archivePath, fs.constants.COPYFILE_FICLONE);
         }
 
         // Parse and filter to exchanges past the high-water mark

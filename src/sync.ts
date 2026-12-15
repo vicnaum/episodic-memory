@@ -150,7 +150,8 @@ function copyIfNewer(src: string, dest: string): boolean {
 
   // Atomic copy: temp file + rename
   const tempDest = dest + '.tmp.' + process.pid;
-  fs.copyFileSync(src, tempDest);
+  // Clone on APFS (zero extra space, independent file); falls back to a copy elsewhere.
+  fs.copyFileSync(src, tempDest, fs.constants.COPYFILE_FICLONE);
   fs.renameSync(tempDest, dest); // Atomic on same filesystem
 
   // Preserve source mtime: harnesses without per-message timestamps (Cursor
