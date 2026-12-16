@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { initDatabase, insertExchange } from './db.js';
 import { parseConversation } from './parser.js';
-import { initEmbeddings, generateExchangeEmbedding } from './embeddings.js';
+import { initEmbeddings, generateExchangeEmbeddings } from './embeddings.js';
 import { summarizeConversation } from './summarizer.js';
 import { getArchiveDir, getExcludedProjects, getConversationSourceDirs, findJsonlFiles, statIfExists } from './paths.js';
 import { formatErrorSentinel, shouldQueueForSummary } from './summary-sentinel.js';
@@ -149,8 +149,8 @@ export async function indexConversations(limitToProject, maxConversations, concu
                         continue;
                     }
                     const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-                    const embedding = await generateExchangeEmbedding(exchange.userMessage, exchange.assistantMessage, toolNames);
-                    insertExchange(db, exchange, embedding, toolNames);
+                    const embeddings = await generateExchangeEmbeddings(exchange.userMessage, exchange.assistantMessage, toolNames);
+                    insertExchange(db, exchange, embeddings, toolNames);
                 }
                 totalExchanges += conv.exchanges.length;
                 conversationsProcessed++;
@@ -241,8 +241,8 @@ export async function indexSession(sessionId, concurrency = 1, noSummaries = fal
                             continue;
                         }
                         const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-                        const embedding = await generateExchangeEmbedding(exchange.userMessage, exchange.assistantMessage, toolNames);
-                        insertExchange(db, exchange, embedding, toolNames);
+                        const embeddings = await generateExchangeEmbeddings(exchange.userMessage, exchange.assistantMessage, toolNames);
+                        insertExchange(db, exchange, embeddings, toolNames);
                     }
                     if (oversizeSkipped > 0) {
                         console.log(`  Skipped ${oversizeSkipped} oversize exchange(s) (> ${maxMessageBytes} bytes; set EPISODIC_MEMORY_MAX_MESSAGE_BYTES to change) — likely embedded-transcript payloads (#139)`);
@@ -363,8 +363,8 @@ export async function indexUnprocessed(concurrency = 1, noSummaries = false) {
                 continue;
             }
             const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-            const embedding = await generateExchangeEmbedding(exchange.userMessage, exchange.assistantMessage, toolNames);
-            insertExchange(db, exchange, embedding, toolNames);
+            const embeddings = await generateExchangeEmbeddings(exchange.userMessage, exchange.assistantMessage, toolNames);
+            insertExchange(db, exchange, embeddings, toolNames);
         }
     }
     if (oversizeSkipped > 0) {

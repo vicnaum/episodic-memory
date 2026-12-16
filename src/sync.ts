@@ -305,7 +305,7 @@ export async function syncConversations(
 
     if (embeddings) {
       const { initDatabase, insertExchange } = await import('./db.js');
-      const { generateExchangeEmbedding } = embeddings;
+      const { generateExchangeEmbeddings } = embeddings;
 
       const db = initDatabase();
 
@@ -343,12 +343,12 @@ export async function syncConversations(
               continue;
             }
             const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-            const embedding = await generateExchangeEmbedding(
+            const embeddings = await generateExchangeEmbeddings(
               exchange.userMessage,
               exchange.assistantMessage,
               toolNames
             );
-            insertExchange(db, exchange, embedding, toolNames);
+            insertExchange(db, exchange, embeddings, toolNames);
           }
 
           result.indexed++;

@@ -11,7 +11,7 @@ const { summarizeSpy } = vi.hoisted(() => ({
 }));
 vi.mock('../src/embeddings.js', () => ({
   initEmbeddings: vi.fn(async () => {}),
-  generateExchangeEmbedding: vi.fn(async () => new Array(384).fill(0)),
+  generateExchangeEmbeddings: vi.fn(async () => new Array(384).fill(0)),
   generateQueryEmbedding: vi.fn(),
   generateEmbedding: vi.fn(),
   initEmbeddingsFailed: false,

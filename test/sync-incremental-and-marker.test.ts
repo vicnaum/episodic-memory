@@ -19,7 +19,7 @@ import * as sqliteVec from 'sqlite-vec';
 const embedSpy = vi.fn(async () => new Array(384).fill(0));
 vi.mock('../src/embeddings.js', () => ({
   initEmbeddings: vi.fn(async () => {}),
-  generateExchangeEmbedding: embedSpy,
+  generateExchangeEmbeddings: embedSpy,
   generateQueryEmbedding: vi.fn(),
   generateEmbedding: vi.fn(),
   initEmbeddingsFailed: false,

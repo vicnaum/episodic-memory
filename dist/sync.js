@@ -276,7 +276,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
         }
         if (embeddings) {
             const { initDatabase, insertExchange } = await import('./db.js');
-            const { generateExchangeEmbedding } = embeddings;
+            const { generateExchangeEmbeddings } = embeddings;
             const db = initDatabase();
             const maxMessageBytes = getMaxMessageBytes();
             let oversizeSkipped = 0;
@@ -306,8 +306,8 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                             continue;
                         }
                         const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-                        const embedding = await generateExchangeEmbedding(exchange.userMessage, exchange.assistantMessage, toolNames);
-                        insertExchange(db, exchange, embedding, toolNames);
+                        const embeddings = await generateExchangeEmbeddings(exchange.userMessage, exchange.assistantMessage, toolNames);
+                        insertExchange(db, exchange, embeddings, toolNames);
                     }
                     result.indexed++;
                 }

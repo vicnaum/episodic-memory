@@ -3,7 +3,7 @@ import path from 'path';
 import os from 'os';
 import { initDatabase, insertExchange } from './db.js';
 import { parseConversation } from './parser.js';
-import { initEmbeddings, generateExchangeEmbedding } from './embeddings.js';
+import { initEmbeddings, generateExchangeEmbeddings } from './embeddings.js';
 import { summarizeConversation } from './summarizer.js';
 import { ConversationExchange } from './types.js';
 import { getArchiveDir, getExcludedProjects, getConversationSourceDirs, findJsonlFiles, statIfExists } from './paths.js';
@@ -190,13 +190,13 @@ export async function indexConversations(
           continue;
         }
         const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-        const embedding = await generateExchangeEmbedding(
+        const embeddings = await generateExchangeEmbeddings(
           exchange.userMessage,
           exchange.assistantMessage,
           toolNames
         );
 
-        insertExchange(db, exchange, embedding, toolNames);
+        insertExchange(db, exchange, embeddings, toolNames);
       }
 
       totalExchanges += conv.exchanges.length;
@@ -297,12 +297,12 @@ export async function indexSession(sessionId: string, concurrency: number = 1, n
             continue;
           }
           const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-          const embedding = await generateExchangeEmbedding(
+          const embeddings = await generateExchangeEmbeddings(
             exchange.userMessage,
             exchange.assistantMessage,
             toolNames
           );
-          insertExchange(db, exchange, embedding, toolNames);
+          insertExchange(db, exchange, embeddings, toolNames);
         }
 
         if (oversizeSkipped > 0) {
@@ -445,12 +445,12 @@ export async function indexUnprocessed(concurrency: number = 1, noSummaries: boo
         continue;
       }
       const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-      const embedding = await generateExchangeEmbedding(
+      const embeddings = await generateExchangeEmbeddings(
         exchange.userMessage,
         exchange.assistantMessage,
         toolNames
       );
-      insertExchange(db, exchange, embedding, toolNames);
+      insertExchange(db, exchange, embeddings, toolNames);
     }
   }
 

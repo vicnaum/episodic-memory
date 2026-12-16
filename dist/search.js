@@ -1,6 +1,7 @@
 import { initDatabase } from './db.js';
 import { initEmbeddings, generateQueryEmbedding } from './embeddings.js';
 import { isErroredSentinel } from './summary-sentinel.js';
+import { ftsQuery } from './search-index.js';
 import fs from 'fs';
 import readline from 'readline';
 /**
@@ -140,6 +141,100 @@ export function l2DistanceToCosineSimilarity(distance) {
     const similarity = 1 - (distance * distance) / 2;
     return Math.max(-1, Math.min(1, similarity));
 }
+/**
+ * Exchanges nearest to the query vector. Searches the start vectors and the
+ * continuation pieces (src/pieces.ts) separately, k nearest each; an exchange
+ * keeps its best distance, so a match deep inside a long exchange counts as
+ * much as a match at its start. Sorted by distance plus the sidechain penalty.
+ */
+function vectorRanking(db, queryVector, k, sidechainClause, filterClause, filterParams) {
+    const best = new Map();
+    const keepBest = (rows) => {
+        for (const row of rows) {
+            const current = best.get(row.id);
+            if (!current || row.distance < current.distance) {
+                best.set(row.id, { distance: row.distance, isSidechain: Boolean(row.is_sidechain) });
+            }
+        }
+    };
+    keepBest(db.prepare(`
+    SELECT e.id, e.is_sidechain, vec.distance
+    FROM vec_exchanges AS vec
+    JOIN exchanges AS e ON vec.id = e.id
+    WHERE vec.embedding MATCH ?
+      AND k = ?
+      ${sidechainClause}
+      ${filterClause}
+  `).all(queryVector, k, ...filterParams));
+    keepBest(db.prepare(`
+    SELECT e.id, e.is_sidechain, vec.distance
+    FROM vec_pieces AS vec
+    JOIN exchange_pieces AS p ON p.piece_id = vec.rowid
+    JOIN exchanges AS e ON e.id = p.exchange_id
+    WHERE vec.embedding MATCH ?
+      AND k = ?
+      ${sidechainClause}
+      ${filterClause}
+  `).all(queryVector, k, ...filterParams));
+    return [...best.entries()]
+        .map(([id, v]) => ({ id, distance: v.distance, score: v.distance + (v.isSidechain ? SIDECHAIN_DISTANCE_PENALTY : 0) }))
+        .sort((a, b) => a.score - b.score)
+        .map(({ id, distance }) => ({ id, distance }));
+}
+/**
+ * Exchanges ranked by keyword relevance (BM25 over the full user + assistant
+ * text, English stemming). Any query word may match; rare words weigh more.
+ * Main-thread exchanges come before sidechains, as in text mode: a subagent's
+ * opening prompt is a dense list of the words it was sent to look for, so it
+ * otherwise outranks the conversation where the work happened.
+ */
+function keywordRanking(db, query, k, sidechainClause, filterClause, filterParams) {
+    const match = ftsQuery(query);
+    if (!match)
+        return [];
+    const rows = db.prepare(`
+    SELECT keys.exchange_id AS id
+    FROM exchanges_fts
+    JOIN exchange_search_keys AS keys ON keys.key = exchanges_fts.rowid
+    JOIN exchanges AS e ON e.id = keys.exchange_id
+    WHERE exchanges_fts MATCH ?
+      ${sidechainClause}
+      ${filterClause}
+    ORDER BY e.is_sidechain ASC, bm25(exchanges_fts)
+    LIMIT ?
+  `).all(match, ...filterParams, k);
+    return rows.map(r => r.id);
+}
+/** Rank constant of reciprocal rank fusion; 60 is the usual value. */
+const RRF_K = 60;
+/**
+ * Weight of the keyword ranking in 'both' mode, relative to the semantic
+ * ranking (1). Keyword matching is noisier on the long, word-heavy queries
+ * agents write, so it counts half.
+ */
+const KEYWORD_WEIGHT = 0.5;
+/**
+ * Merge rankings by reciprocal rank fusion: an exchange scores the sum of
+ * weight / (RRF_K + rank) over the lists it appears in. It needs no common
+ * score scale, so a vector distance and a BM25 score can be combined.
+ */
+export function fuseRankings(rankings, weights = rankings.map(() => 1)) {
+    const scores = new Map();
+    rankings.forEach((ranking, j) => {
+        ranking.forEach((id, i) => scores.set(id, (scores.get(id) ?? 0) + weights[j] / (RRF_K + i + 1)));
+    });
+    return [...scores.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+function fetchExchangeRows(db, ids) {
+    if (ids.length === 0)
+        return new Map();
+    const rows = db.prepare(`
+    SELECT ${EXCHANGE_SELECT_COLUMNS}
+    FROM exchanges AS e
+    WHERE e.id IN (${ids.map(() => '?').join(', ')})
+  `).all(...ids);
+    return new Map(rows.map(row => [row.id, row]));
+}
 function validateISODate(dateStr, paramName) {
     const isoDateRegex = /^\d{4}-\d{2}-\d{2}$/;
     if (!isoDateRegex.test(dateStr)) {
@@ -164,30 +259,27 @@ export async function searchConversations(query, options = {}) {
     let results = [];
     const { sql: filterClause, params: filterParams } = buildSearchFilters(options);
     if (mode === 'vector' || mode === 'both') {
-        // Vector similarity search.
+        // Vector similarity search over start vectors and continuation pieces.
         // vec0 applies KNN before the WHERE clause and before our sidechain
         // de-rank, so we over-fetch candidates and trim after the final ordering.
+        // In 'both' mode the candidate lists are longer, because the merge below
+        // can lift an exchange that ranks low in one list but high in the other.
         await initEmbeddings();
         const queryEmbedding = await generateQueryEmbedding(query);
-        const k = limit * 3;
-        const stmt = db.prepare(`
-      SELECT
-        ${EXCHANGE_SELECT_COLUMNS},
-        vec.distance
-      FROM vec_exchanges AS vec
-      JOIN exchanges AS e ON vec.id = e.id
-      WHERE vec.embedding MATCH ?
-        AND k = ?
-        ${sidechainClause}
-        ${filterClause}
-      ORDER BY (vec.distance + e.is_sidechain * ?) ASC
-    `);
-        results = stmt.all(Buffer.from(new Float32Array(queryEmbedding).buffer), k, ...filterParams, SIDECHAIN_DISTANCE_PENALTY);
-        if (results.length > limit) {
-            results = results.slice(0, limit);
+        const k = mode === 'vector' ? limit * 3 : Math.max(limit * 5, 50);
+        const ranked = vectorRanking(db, Buffer.from(new Float32Array(queryEmbedding).buffer), k, sidechainClause, filterClause, filterParams);
+        const distanceById = new Map(ranked.map(r => [r.id, r.distance]));
+        let ids = ranked.map(r => r.id);
+        if (mode === 'both') {
+            ids = fuseRankings([ids, keywordRanking(db, query, k, sidechainClause, filterClause, filterParams)], [1, KEYWORD_WEIGHT]);
         }
+        const rowsById = fetchExchangeRows(db, ids.slice(0, limit));
+        results = ids.slice(0, limit)
+            .map(id => rowsById.get(id))
+            .filter(row => row !== undefined)
+            .map(row => ({ ...row, distance: distanceById.get(row.id) ?? null }));
     }
-    if (mode === 'text' || mode === 'both') {
+    if (mode === 'text') {
         // Text search: AND of per-token LIKE patterns so multi-word queries match
         // when every term appears somewhere in the exchange (any order, either field).
         // See #127 — whole-query contiguous substring matching returned empty for
@@ -205,19 +297,7 @@ export async function searchConversations(query, options = {}) {
       ORDER BY e.is_sidechain ASC, e.timestamp DESC
       LIMIT ?
     `);
-        const textResults = textStmt.all(...textMatchParams, ...filterParams, limit);
-        if (mode === 'both') {
-            // Merge and deduplicate by ID
-            const seenIds = new Set(results.map(r => r.id));
-            for (const textResult of textResults) {
-                if (!seenIds.has(textResult.id)) {
-                    results.push(textResult);
-                }
-            }
-        }
-        else {
-            results = textResults;
-        }
+        results = textStmt.all(...textMatchParams, ...filterParams, limit);
     }
     db.close();
     return results.map((row) => {
@@ -235,9 +315,11 @@ export async function searchConversations(query, options = {}) {
         // Create snippet (first 200 chars, collapse newlines)
         const snippetText = exchange.userMessage.substring(0, 200).replace(/\s+/g, ' ').trim();
         const snippet = snippetText + (exchange.userMessage.length > 200 ? '...' : '');
+        // A result found only by keyword (in 'both' mode) has no vector distance,
+        // so it shows no match percentage rather than a made-up one.
         return {
             exchange,
-            similarity: mode === 'text' ? undefined : l2DistanceToCosineSimilarity(row.distance),
+            similarity: mode === 'text' || row.distance == null ? undefined : l2DistanceToCosineSimilarity(row.distance),
             snippet,
             summary
         };

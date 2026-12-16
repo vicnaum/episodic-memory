@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Search now covers whole exchanges. The vector of an exchange only ever saw
+  its first 2,000 characters, while 40% of exchanges run longer. Those now also
+  get continuation pieces: the rest of the text, split at paragraph, line and
+  sentence breaks into pieces of up to 1,800 characters that overlap by 300.
+  Each exchange is scored by its best piece. Start vectors are unchanged, so
+  short exchanges are never re-embedded and older builds can still read the
+  database.
+- The default `both` mode merges the semantic ranking with a new FTS5 keyword
+  index (BM25, English stemming, full text) by reciprocal rank fusion, keyword
+  at half weight and main-thread exchanges first. The old merge appended
+  substring matches, newest first, after the vector results. `both` now
+  returns at most `limit` results, in about 100 ms instead of 200 ms on 49k
+  exchanges. `text` mode is unchanged.
+- Measured end to end on 49k real exchanges with 136 test queries. On
+  questions about the later part of long exchanges, the mean reciprocal rank
+  rose from 0.20 to 0.25. A blind judge comparing top-5 lists preferred the new
+  results 16 to 10 overall, with 22 ties. On the later-part questions it
+  preferred them 6 to 1.
+- Existing databases are upgraded by the embedding migration
+  (`EMBEDDING_VERSION` 2): every exchange is added to the keyword index at once,
+  then long exchanges get their pieces in batches during sync. To do it all at
+  once, run `EPISODIC_MEMORY_MIGRATION_BATCH=100000 EPISODIC_MEMORY_EMBED_THREADS=0
+  episodic-memory sync`. It took about 25 minutes for 49k exchanges with all CPU
+  cores, and the database grew by about 20%.
+
 ### Fixed
 
 - Native database installs now use the N-API-based `better-sqlite3` 13.x line, so switching Node versions no longer leaves an ABI-specific binding behind. This also avoids a Node 24.19-24.21 cleanup-hook crash caused by rebuilding the old 12.x addon from source. Install verification now performs a real sqlite-vec write and nearest-neighbor query, and the MCP integration test covers text search, vector search, and reading the returned archive.

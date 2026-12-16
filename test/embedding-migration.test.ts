@@ -13,7 +13,8 @@ import {
   runMigrationBatch,
   countStale,
 } from '../src/embedding-migration.js';
-import { generateExchangeEmbedding, initEmbeddings } from '../src/embeddings.js';
+import { generateEmbedding, initEmbeddings } from '../src/embeddings.js';
+import { ensureSearchTables } from '../src/search-index.js';
 
 describe('embedding migration', () => {
   let testDir: string;
@@ -55,6 +56,7 @@ describe('embedding migration', () => {
       );
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_exchanges USING vec0(id TEXT PRIMARY KEY, embedding FLOAT[384]);
     `);
+    ensureSearchTables(db);
     const ids: string[] = [];
     for (let i = 0; i < n; i++) {
       const id = `ex-${i}`;
@@ -156,11 +158,11 @@ describe('embedding migration', () => {
 
     await initEmbeddings();
     // Process in two batches to verify resumability.
-    const first = await runMigrationBatch(db, testDir, 3, generateExchangeEmbedding);
+    const first = await runMigrationBatch(db, testDir, 3, generateEmbedding);
     expect(first).toBe(3);
     expect(countStale(db)).toBe(N - 3);
 
-    const second = await runMigrationBatch(db, testDir, 10, generateExchangeEmbedding);
+    const second = await runMigrationBatch(db, testDir, 10, generateEmbedding);
     expect(second).toBe(N - 3);
     expect(countStale(db)).toBe(0);
 

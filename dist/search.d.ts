@@ -39,6 +39,12 @@ export declare function buildTextMatchClause(query: string): {
  * the L2 distance returned by sqlite-vec satisfies the unit-vector identity.
  */
 export declare function l2DistanceToCosineSimilarity(distance: number): number;
+/**
+ * Merge rankings by reciprocal rank fusion: an exchange scores the sum of
+ * weight / (RRF_K + rank) over the lists it appears in. It needs no common
+ * score scale, so a vector distance and a BM25 score can be combined.
+ */
+export declare function fuseRankings(rankings: string[][], weights?: number[]): string[];
 export declare function searchConversations(query: string, options?: SearchOptions): Promise<SearchResult[]>;
 export declare function formatResults(results: Array<SearchResult & {
     summary?: string;

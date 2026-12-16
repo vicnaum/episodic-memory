@@ -43,7 +43,7 @@ const SearchInputSchema = z
         'Search query - string for single concept, array of strings for multi-concept AND search'
       ),
     mode: SearchModeEnum.default('both').describe(
-      'Search mode: "vector" for semantic similarity, "text" for exact matching, "both" for combined (default: "both"). Only used for single-concept searches.'
+      'Search mode: "vector" for semantic similarity, "text" for exact matching (every word must appear), "both" to merge semantic and keyword (BM25) rankings (default: "both"). Only used for single-concept searches.'
     ),
     limit: z
       .number()

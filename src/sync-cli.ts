@@ -7,7 +7,7 @@ import {
 } from './paths.js';
 import { shouldSkipReentrantSync } from './summarizer.js';
 import { initDatabase } from './db.js';
-import { generateExchangeEmbedding, initEmbeddings } from './embeddings.js';
+import { generateEmbedding, initEmbeddings } from './embeddings.js';
 import { runMigrationBatch, countStale } from './embedding-migration.js';
 import { exportOpencodeSessions } from './opencode-sync.js';
 import { spawn } from 'child_process';
@@ -251,8 +251,8 @@ async function syncAll() {
   }
 
   // After regular sync, do a batch of embedding migration if any rows are
-  // still on the old encoder. Lock-protected; if another process is already
-  // migrating, this is a no-op.
+  // behind EMBEDDING_VERSION (old encoder, or no continuation pieces yet).
+  // Lock-protected; if another process is already migrating, this is a no-op.
   await runEmbeddingMigrationPhase();
 }
 
@@ -264,13 +264,13 @@ async function runEmbeddingMigrationPhase(): Promise<void> {
     const stale = countStale(db);
     if (stale === 0) return;
 
-    console.error(`\nepisodic-memory: ${stale} exchange(s) on the old embedding model — migrating up to ${MIGRATION_BATCH_SIZE} this run`);
+    console.error(`\nepisodic-memory: ${stale} exchange(s) need newer search vectors — updating up to ${MIGRATION_BATCH_SIZE} this run`);
     await initEmbeddings();
     const indexDir = getIndexDir();
-    const done = await runMigrationBatch(db, indexDir, MIGRATION_BATCH_SIZE, generateExchangeEmbedding);
+    const done = await runMigrationBatch(db, indexDir, MIGRATION_BATCH_SIZE, generateEmbedding);
     if (done > 0) {
       const after = countStale(db);
-      console.error(`episodic-memory: re-embedded ${done} (${after} still stale; will resume on next sync)`);
+      console.error(`episodic-memory: updated ${done} (${after} still stale; will resume on next sync)`);
     }
   } catch (err) {
     console.error('episodic-memory: migration phase error:', err instanceof Error ? err.message : err);

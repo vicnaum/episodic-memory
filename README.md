@@ -412,9 +412,9 @@ open output.html
 
 1. **Sync** - Copies conversation files from Claude Code and Codex transcript directories to archive; exports opencode sessions from SQLite into generated JSONL transcripts
 2. **Parse** - Extracts user-agent exchanges from Claude Code JSONL, Codex rollout JSONL, or opencode transcript JSONL
-3. **Embed** - Generates vector embeddings using Transformers.js (local, offline)
-4. **Index** - Stores in SQLite with sqlite-vec for fast similarity search
-5. **Search** - Semantic search using vector similarity or exact text matching
+3. **Embed** - Generates vector embeddings using Transformers.js (local, offline): one for the first 2,000 characters of each exchange, plus overlapping pieces covering the rest of longer exchanges
+4. **Index** - Stores vectors in SQLite with sqlite-vec for fast similarity search, and the full text in an FTS5 keyword index
+5. **Search** - Merges the semantic ranking with a keyword (BM25) ranking by default; vector-only and exact text matching are also available
 
 ## Excluding Conversations
 
@@ -472,12 +472,28 @@ Search indexed conversations using semantic similarity or exact text matching.
 - `include_sidechains` (boolean): Include subagent/workflow (sidechain) conversations, de-ranked below main-thread matches (default: `true`; set `false` to search only the main thread)
 - `response_format` ('markdown' | 'json'): Output format (default: 'markdown')
 
-**Text-match behavior:** In `text` mode (and the text half of `both`), the *whole
-query* is matched as a single case-insensitive substring — there is no word
-splitting, stemming, or per-term AND/OR. A `text` search only matches an exchange
-when the entire query appears verbatim and contiguous in one message, so it is
-best for exact strings (git SHAs, error codes) rather than natural-language
-phrases. Use `vector` or `both` for descriptive queries.
+**Search modes:**
+- `both` (default) merges two rankings by reciprocal rank fusion: semantic
+  similarity, and keyword relevance (BM25 with English stemming over the full
+  user and assistant text, where any query word may match and rare words weigh
+  more). The keyword ranking counts half and lists main-thread exchanges before
+  sidechains. A result found only by keyword shows no match percentage.
+- `vector` ranks by semantic similarity alone.
+- `text` matches exchanges that contain every query word as a case-insensitive
+  substring, in any order, newest first. It is best for exact strings (git SHAs,
+  error codes, file names).
+
+**Long exchanges:** an exchange's main vector covers its first 2,000 characters.
+About 40% of exchanges are longer, so each of those also gets continuation pieces:
+the rest of the text split at paragraph, line and sentence breaks into pieces of
+up to 1,800 characters, each repeating the last 300 characters of the one before.
+A search scores an exchange by its best piece, so something said late in a long
+answer is still found. Databases indexed before this version get their pieces
+and keyword index from the background migration during sync, up to
+`EPISODIC_MEMORY_MIGRATION_BATCH` (default 500) exchanges per run; to do it all
+at once with all CPU cores, run
+`EPISODIC_MEMORY_MIGRATION_BATCH=100000 EPISODIC_MEMORY_EMBED_THREADS=0 episodic-memory sync`
+(about 25 minutes for 49k exchanges).
 
 **Sidechain conversations:** Work that happens inside subagents or `Workflow`
 runs is recorded as *sidechain* exchanges. These are searched by default and

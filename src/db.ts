@@ -4,7 +4,15 @@ import path from 'path';
 import fs from 'fs';
 import * as sqliteVec from 'sqlite-vec';
 import { getDbPath } from './paths.js';
-import { EMBEDDING_VERSION } from './embedding-migration.js';
+import { EMBEDDING_VERSION, START_ONLY_EMBEDDING_VERSION } from './embedding-migration.js';
+import { exchangeText, needsContinuationPieces } from './pieces.js';
+import {
+  ensureSearchTables,
+  replaceContinuationPieces,
+  replaceKeywordEntry,
+  keywordText,
+  deleteSearchEntries,
+} from './search-index.js';
 
 export function migrateSchema(db: Database.Database): void {
   const columns = db.prepare(`SELECT name FROM pragma_table_info('exchanges')`).all() as Array<{ name: string }>;
@@ -181,6 +189,10 @@ export function initDatabase(): Database.Database {
   // Run migrations first
   migrateSchema(db);
 
+  // Continuation pieces and the keyword index (src/search-index.ts). Existing
+  // databases get empty tables here; the embedding migration fills them.
+  ensureSearchTables(db);
+
   // Create indexes (after migrations ensure columns exist)
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_timestamp ON exchanges(timestamp DESC)
@@ -210,13 +222,28 @@ export function initDatabase(): Database.Database {
   return db;
 }
 
+/**
+ * Store an exchange with its search index entries.
+ *
+ * `embeddings` is what generateExchangeEmbeddings returns: the start vector,
+ * then one vector per continuation piece. A single vector (the start vector
+ * only, as older callers pass) is accepted too; a long exchange stored that
+ * way is stamped START_ONLY_EMBEDDING_VERSION, so the embedding migration
+ * adds its continuation pieces later.
+ */
 export function insertExchange(
   db: Database.Database,
   exchange: ConversationExchange,
-  embedding: number[],
+  embeddings: number[] | number[][],
   toolNames?: string[]
 ): void {
   const now = Date.now();
+  const startOnly = typeof embeddings[0] === 'number';
+  const vectors = startOnly ? [embeddings as number[]] : (embeddings as number[][]);
+  const text = exchangeText(exchange.userMessage, exchange.assistantMessage, toolNames);
+  const embeddingVersion = startOnly && needsContinuationPieces(text)
+    ? START_ONLY_EMBEDDING_VERSION
+    : EMBEDDING_VERSION;
 
   const stmt = db.prepare(`
     INSERT OR REPLACE INTO exchanges
@@ -249,7 +276,7 @@ export function insertExchange(
     exchange.thinkingLevel || null,
     exchange.thinkingDisabled ? 1 : 0,
     exchange.thinkingTriggers || null,
-    EMBEDDING_VERSION
+    embeddingVersion
   );
 
   // Insert into vector table (delete first since virtual tables don't support REPLACE)
@@ -261,7 +288,12 @@ export function insertExchange(
     VALUES (?, ?)
   `);
 
-  vecStmt.run(exchange.id, Buffer.from(new Float32Array(embedding).buffer));
+  vecStmt.run(exchange.id, Buffer.from(new Float32Array(vectors[0]).buffer));
+
+  // Continuation pieces (replaced wholesale: the text may have changed) and
+  // the keyword index entry over the full text.
+  replaceContinuationPieces(db, exchange.id, vectors.slice(1));
+  replaceKeywordEntry(db, exchange.id, keywordText(exchange.userMessage, exchange.assistantMessage));
 
   // Insert tool calls if present
   if (exchange.toolCalls && exchange.toolCalls.length > 0) {
@@ -301,8 +333,8 @@ export function getFileLastIndexed(db: Database.Database, archivePath: string): 
 }
 
 export function deleteExchange(db: Database.Database, id: string): void {
-  // Delete from vector table
-  db.prepare(`DELETE FROM vec_exchanges WHERE id = ?`).run(id);
+  // Delete the start vector, continuation pieces and keyword entry
+  deleteSearchEntries(db, id);
 
   // Delete from main table
   db.prepare(`DELETE FROM exchanges WHERE id = ?`).run(id);
