@@ -17,7 +17,7 @@ it.each(['claude','codex'])('one bounded %s query even for huge histories', asyn
   expect(query).toHaveBeenCalledTimes(1);
   const { prompt, options } = vi.mocked(query).mock.calls[0][0];
   expect(options).not.toHaveProperty('resume');
-  expect(options?.model).toBe('haiku');
+  expect(options?.model).toBe('claude-haiku-5-5');
   expect(prompt).not.toContain('private-tool-output');
   const text = formatConversationText(rows);
   expect(prompt).toContain(text);

@@ -220,7 +220,7 @@ By default, episodic-memory uses your Claude Code authentication for Claude Code
 To route summarization through a custom Anthropic-compatible endpoint or override the model:
 
 ```bash
-# Override model (default: haiku)
+# Override model (default: claude-haiku-5-5)
 export EPISODIC_MEMORY_API_MODEL=opus
 
 # Override fallback model on error (default: sonnet)

@@ -307,7 +307,7 @@ export function extractSummary(text) {
 }
 export function buildSummarizerQueryOptions() {
     return {
-        model: 'haiku',
+        model: process.env.EPISODIC_MEMORY_API_MODEL || 'claude-haiku-5-5',
         env: getApiEnv(),
         persistSession: false,
         tools: [],

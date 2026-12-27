@@ -4,7 +4,7 @@ import { buildSummarizerQueryOptions, getApiEnv, shouldSkipReentrantSync } from 
 it('uses an isolated Haiku query without session history, tools or plugins', () => {
   const options = buildSummarizerQueryOptions();
   expect(options).toMatchObject({
-    model: 'haiku', persistSession: false, tools: [], strictMcpConfig: true, settingSources: [],
+    model: 'claude-haiku-5-5', persistSession: false, tools: [], strictMcpConfig: true, settingSources: [],
   });
   for (const key of ['resume', 'forkSession', 'cwd']) expect(options).not.toHaveProperty(key);
 });
