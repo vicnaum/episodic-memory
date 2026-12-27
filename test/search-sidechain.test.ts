@@ -60,6 +60,9 @@ function makeExchangeLines(opts: {
   return userLine + '\n' + assistantLine + '\n';
 }
 
+// The very same text in two files is one result (see search-copies.test.ts).
+const OTHER_TEXT = { assistantText: 'Answer about it.' };
+
 describe('search sidechain visibility', () => {
   let testDir: string;
   let projectsDir: string;
@@ -147,12 +150,12 @@ describe('search sidechain visibility', () => {
   });
 
   it('de-ranks sidechains below equally-relevant main-thread rows (vector)', async () => {
-    // Identical content in two files: same embedding, same distance to the
-    // query, so ordering is decided purely by the sidechain de-rank penalty.
+    // Nearly identical content in two files: nearly the same distance to the
+    // query, so ordering is decided by the sidechain de-rank penalty.
     const body = { topic: 'connection pool exhaustion under load' };
     await seed('proj', {
       'main.jsonl': makeExchangeLines({ seq: 1, sessionId: 's-main', isSidechain: false, ...body }),
-      'sub.jsonl': makeExchangeLines({ seq: 2, sessionId: 's-sub', isSidechain: true, ...body }),
+      'sub.jsonl': makeExchangeLines({ seq: 2, sessionId: 's-sub', isSidechain: true, ...body, ...OTHER_TEXT }),
     });
 
     const results = await searchConversations('connection pool exhaustion under load', {
@@ -168,7 +171,7 @@ describe('search sidechain visibility', () => {
     const body = { topic: 'connection pool exhaustion under load' };
     await seed('proj', {
       'main.jsonl': makeExchangeLines({ seq: 1, sessionId: 's-main', isSidechain: false, ...body }),
-      'sub.jsonl': makeExchangeLines({ seq: 2, sessionId: 's-sub', isSidechain: true, ...body }),
+      'sub.jsonl': makeExchangeLines({ seq: 2, sessionId: 's-sub', isSidechain: true, ...body, ...OTHER_TEXT }),
     });
 
     const results = await searchConversations('connection pool exhaustion under load', {
@@ -183,7 +186,7 @@ describe('search sidechain visibility', () => {
   it('returns both main-thread and sidechain rows by default', async () => {
     await seed('proj', {
       'main.jsonl': makeExchangeLines({ seq: 1, sessionId: 's-main', isSidechain: false, topic: 'retry backoff jitter' }),
-      'sub.jsonl': makeExchangeLines({ seq: 2, sessionId: 's-sub', isSidechain: true, topic: 'retry backoff jitter' }),
+      'sub.jsonl': makeExchangeLines({ seq: 2, sessionId: 's-sub', isSidechain: true, topic: 'retry backoff jitter', ...OTHER_TEXT }),
     });
 
     const results = await searchConversations('retry backoff jitter', { mode: 'both', limit: 10 });

@@ -260,6 +260,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 exchange: r.exchange,
                 similarity: r.similarity,
                 snippet: r.snippet,
+                copies: r.copies,
               })),
               count: results.length,
               mode: params.mode,

@@ -47,7 +47,7 @@ function makeExchangeLines(opts: {
     message: {
       model: 'claude-sonnet-4-5',
       role: 'assistant',
-      content: [{ type: 'text', text: `Answer about ${topic}` }],
+      content: [{ type: 'text', text: `Answer ${seq} about ${topic}` }],
     },
     uuid: assistantUuid,
     timestamp: ts,

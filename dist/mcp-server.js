@@ -24759,6 +24759,7 @@ var StdioServerTransport = class {
 import Database from "better-sqlite3";
 import path2 from "path";
 import fs2 from "fs";
+import { createHash } from "crypto";
 import * as sqliteVec from "sqlite-vec";
 
 // src/paths.ts
@@ -24802,6 +24803,13 @@ import * as lockfile from "proper-lockfile";
 var DEFAULT_STALE_MS = 10 * 60 * 1e3;
 
 // src/db.ts
+function textHash(user, assistant) {
+  return createHash("md5").update(user.trim()).update("\0").update(assistant.trim()).digest("hex");
+}
+var VECTOR_TABLE = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_exchanges USING vec0(
+  id TEXT PRIMARY KEY,
+  embedding FLOAT[384]
+)`;
 function migrateSchema(db) {
   const columns = db.prepare(`SELECT name FROM pragma_table_info('exchanges')`).all();
   const columnNames = new Set(columns.map((c) => c.name));
@@ -24820,7 +24828,9 @@ function migrateSchema(db) {
     { name: "thinking_level", sql: "ALTER TABLE exchanges ADD COLUMN thinking_level TEXT" },
     { name: "thinking_disabled", sql: "ALTER TABLE exchanges ADD COLUMN thinking_disabled BOOLEAN" },
     { name: "thinking_triggers", sql: "ALTER TABLE exchanges ADD COLUMN thinking_triggers TEXT" },
-    { name: "embedding_version", sql: "ALTER TABLE exchanges ADD COLUMN embedding_version INTEGER NOT NULL DEFAULT 0" }
+    { name: "embedding_version", sql: "ALTER TABLE exchanges ADD COLUMN embedding_version INTEGER NOT NULL DEFAULT 0" },
+    // Rows from before stay NULL until `index --compact`; search hashes them on the fly.
+    { name: "text_hash", sql: "ALTER TABLE exchanges ADD COLUMN text_hash TEXT" }
   ];
   let migrated = false;
   for (const migration of migrations) {
@@ -24887,6 +24897,7 @@ function initDatabase() {
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
+  db.function("text_hash", { deterministic: true }, (user, assistant) => textHash(String(user), String(assistant)));
   db.exec(`
     CREATE TABLE IF NOT EXISTS exchanges (
       id TEXT PRIMARY KEY,
@@ -24912,7 +24923,8 @@ function initDatabase() {
       thinking_level TEXT,
       thinking_disabled BOOLEAN,
       thinking_triggers TEXT,
-      embedding_version INTEGER NOT NULL DEFAULT 0
+      embedding_version INTEGER NOT NULL DEFAULT 0,
+      text_hash TEXT
     )
   `);
   db.exec(`
@@ -24927,12 +24939,7 @@ function initDatabase() {
       FOREIGN KEY (exchange_id) REFERENCES exchanges(id) ON DELETE CASCADE
     )
   `);
-  db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS vec_exchanges USING vec0(
-      id TEXT PRIMARY KEY,
-      embedding FLOAT[384]
-    )
-  `);
+  db.exec(VECTOR_TABLE);
   migrateSchema(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_timestamp ON exchanges(timestamp DESC)
@@ -24942,6 +24949,9 @@ function initDatabase() {
   `);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_archive_path ON exchanges(archive_path)
+  `);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_text_hash ON exchanges(text_hash)
   `);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_project ON exchanges(project)
@@ -25155,67 +25165,92 @@ function validateISODate(dateStr, paramName) {
     throw new Error(`Invalid ${paramName} date: "${dateStr}". Not a valid calendar date.`);
   }
 }
-async function searchConversations(query, options = {}) {
+var CANDIDATE_COLUMNS = `e.id, e.archive_path, e.timestamp, e.is_sidechain,
+        COALESCE(e.text_hash, text_hash(e.user_message, e.assistant_message)) AS hash`;
+var MAX_K = 4096;
+function addTo(groups, row) {
+  const group = groups.get(row.hash);
+  if (group) group.members.set(row.id, row);
+  else groups.set(row.hash, { best: row, members: /* @__PURE__ */ new Map([[row.id, row]]) });
+}
+function newest(members) {
+  const age = (row) => {
+    try {
+      return fs3.statSync(row.archive_path).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
+  return [...members].map((row) => ({ row, age: age(row) })).sort((a, b2) => a.row.is_sidechain - b2.row.is_sidechain || (a.row.timestamp === b2.row.timestamp ? 0 : a.row.timestamp < b2.row.timestamp ? 1 : -1) || b2.age - a.age)[0].row;
+}
+async function searchConversations(query, options = {}, everyCopy = false) {
   const { limit = 10, mode = "both", after, before } = options;
   const includeSidechains = options.include_sidechains !== false;
   const sidechainClause = includeSidechains ? "" : "AND e.is_sidechain = 0";
   if (after) validateISODate(after, "--after");
   if (before) validateISODate(before, "--before");
   const db = initDatabase();
-  let results = [];
   const { sql: filterClause, params: filterParams } = buildSearchFilters(options);
-  if (mode === "vector" || mode === "both") {
-    await initEmbeddings();
-    const queryEmbedding = await generateQueryEmbedding(query);
-    const k2 = limit * 3;
-    const stmt = db.prepare(`
-      SELECT
-        ${EXCHANGE_SELECT_COLUMNS},
-        vec.distance
-      FROM vec_exchanges AS vec
-      JOIN exchanges AS e ON vec.id = e.id
-      WHERE vec.embedding MATCH ?
-        AND k = ?
-        ${sidechainClause}
-        ${filterClause}
-      ORDER BY (vec.distance + e.is_sidechain * ?) ASC
-    `);
-    results = stmt.all(
-      Buffer.from(new Float32Array(queryEmbedding).buffer),
-      k2,
-      ...filterParams,
-      SIDECHAIN_DISTANCE_PENALTY
-    );
-    if (results.length > limit) {
-      results = results.slice(0, limit);
-    }
-  }
-  if (mode === "text" || mode === "both") {
-    const { sql: textMatchSql, params: textMatchParams } = buildTextMatchClause(query);
-    const textStmt = db.prepare(`
-      SELECT
-        ${EXCHANGE_SELECT_COLUMNS},
-        0 as distance
-      FROM exchanges AS e
-      WHERE ${textMatchSql}
-        ${sidechainClause}
-        ${filterClause}
-      ORDER BY e.is_sidechain ASC, e.timestamp DESC
-      LIMIT ?
-    `);
-    const textResults = textStmt.all(...textMatchParams, ...filterParams, limit);
-    if (mode === "both") {
-      const seenIds = new Set(results.map((r) => r.id));
-      for (const textResult of textResults) {
-        if (!seenIds.has(textResult.id)) {
-          results.push(textResult);
+  const results = [];
+  try {
+    let found = [];
+    if (mode === "vector" || mode === "both") {
+      await initEmbeddings();
+      const vector = Buffer.from(new Float32Array(await generateQueryEmbedding(query)).buffer);
+      const stmt = db.prepare(`
+        SELECT ${CANDIDATE_COLUMNS}, vec.distance
+        FROM vec_exchanges AS vec
+        JOIN exchanges AS e ON vec.id = e.id
+        WHERE vec.embedding MATCH ?
+          AND k = ?
+          ${sidechainClause}
+          ${filterClause}
+        ORDER BY (vec.distance + e.is_sidechain * ?) ASC
+      `);
+      const { total } = db.prepare("SELECT count(*) AS total FROM vec_exchanges_rowids").get();
+      for (let k2 = Math.min(Math.max(limit * 5, 50), MAX_K); ; k2 = Math.min(k2 * 4, MAX_K)) {
+        const groups = /* @__PURE__ */ new Map();
+        for (const row of stmt.all(vector, k2, ...filterParams, SIDECHAIN_DISTANCE_PENALTY)) {
+          addTo(groups, row);
         }
+        found = [...groups.values()].slice(0, limit);
+        if (groups.size >= limit || k2 >= total || k2 >= MAX_K) break;
       }
-    } else {
-      results = textResults;
     }
+    if (mode === "text" || mode === "both") {
+      const { sql: textMatchSql, params: textMatchParams } = buildTextMatchClause(query);
+      const rows = db.prepare(`
+        SELECT ${CANDIDATE_COLUMNS}, 0 AS distance
+        FROM exchanges AS e
+        WHERE ${textMatchSql}
+          ${sidechainClause}
+          ${filterClause}
+        ORDER BY e.is_sidechain ASC, e.timestamp DESC
+      `).iterate(...textMatchParams, ...filterParams);
+      const groups = /* @__PURE__ */ new Map();
+      for (const row of rows) {
+        if (groups.size >= limit && !groups.has(row.hash)) break;
+        addTo(groups, row);
+      }
+      const seen = new Set(found.map((group) => group.best.hash));
+      found.push(...[...groups.values()].filter((group) => !seen.has(group.best.hash)));
+    }
+    const copies = db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
+      WHERE e.text_hash = ? ${sidechainClause} ${filterClause}`);
+    const full = db.prepare(`SELECT ${EXCHANGE_SELECT_COLUMNS} FROM exchanges AS e WHERE e.id = ?`);
+    for (const { best, members } of found) {
+      for (const row of copies.all(best.hash, ...filterParams)) members.set(row.id, row);
+      for (const { id } of everyCopy ? members.values() : [newest(members.values())]) {
+        results.push({
+          ...full.get(id),
+          distance: best.distance,
+          copies: everyCopy ? void 0 : members.size - 1
+        });
+      }
+    }
+  } finally {
+    db.close();
   }
-  db.close();
   return results.map((row) => {
     const exchange = exchangeFromRow(row);
     const summaryPath = row.archive_path.replace(".jsonl", "-summary.txt");
@@ -25232,6 +25267,7 @@ async function searchConversations(query, options = {}) {
       exchange,
       similarity: mode === "text" ? void 0 : l2DistanceToCosineSimilarity(row.distance),
       snippet,
+      copies: row.copies,
       summary
     };
   });
@@ -25251,6 +25287,9 @@ async function countLines(filePath) {
   } catch (error51) {
     return 0;
   }
+}
+function copiesNote(copies) {
+  return `Newest place, also in ${copies} ${copies === 1 ? "copy" : "copies"}`;
 }
 function getFileSizeInKB(filePath) {
   try {
@@ -25294,6 +25333,8 @@ async function formatResults(results) {
     const fileSizeKB = getFileSizeInKB(result.exchange.archivePath);
     const totalLines = await countLines(result.exchange.archivePath);
     const lineRange = `${result.exchange.lineStart}-${result.exchange.lineEnd}`;
+    if (result.copies) output += `   ${copiesNote(result.copies)}
+`;
     output += `   Lines ${lineRange} in ${result.exchange.archivePath} (${fileSizeKB}KB, ${totalLines} lines)
 
 `;
@@ -25306,7 +25347,7 @@ async function searchMultipleConcepts(concepts, options = {}) {
     return [];
   }
   const conceptResults = await Promise.all(
-    concepts.map((concept) => searchConversations(concept, { ...options, limit: limit * 5, mode: "vector" }))
+    concepts.map((concept) => searchConversations(concept, { ...options, limit: limit * 5, mode: "vector" }, true))
   );
   const conversationMap = /* @__PURE__ */ new Map();
   conceptResults.forEach((results, conceptIndex) => {
@@ -25318,26 +25359,34 @@ async function searchMultipleConcepts(concepts, options = {}) {
       conversationMap.get(key).push({ ...result, conceptIndex });
     });
   });
-  const multiConceptResults = [];
+  const multiConceptResults = /* @__PURE__ */ new Map();
+  const age = (file2) => {
+    try {
+      return fs3.statSync(file2).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
   for (const [archivePath, results] of conversationMap.entries()) {
     const representedConcepts = new Set(results.map((r) => r.conceptIndex));
     if (representedConcepts.size === concepts.length) {
-      const conceptSimilarities = concepts.map((_concept, index) => {
-        const result = results.find((r) => r.conceptIndex === index);
-        return result?.similarity || 0;
-      });
+      const matches = concepts.map((_concept, index) => results.find((r) => r.conceptIndex === index));
+      const conceptSimilarities = matches.map((match) => match.similarity || 0);
       const averageSimilarity = conceptSimilarities.reduce((sum, sim) => sum + sim, 0) / conceptSimilarities.length;
       const firstResult = results[0];
-      multiConceptResults.push({
-        exchange: firstResult.exchange,
-        snippet: firstResult.snippet,
+      const texts = matches.map((m2) => textHash(m2.exchange.userMessage, m2.exchange.assistantMessage)).join();
+      const other = multiConceptResults.get(texts);
+      const show = other && age(other.exchange.archivePath) >= age(archivePath) ? other : firstResult;
+      multiConceptResults.set(texts, {
+        exchange: show.exchange,
+        snippet: show.snippet,
         conceptSimilarities,
-        averageSimilarity
+        averageSimilarity,
+        copies: other ? other.copies + 1 : 0
       });
     }
   }
-  multiConceptResults.sort((a, b2) => b2.averageSimilarity - a.averageSimilarity);
-  return multiConceptResults.slice(0, limit);
+  return [...multiConceptResults.values()].sort((a, b2) => b2.averageSimilarity - a.averageSimilarity).slice(0, limit);
 }
 async function formatMultiConceptResults(results, concepts) {
   if (results.length === 0) {
@@ -25369,6 +25418,8 @@ async function formatMultiConceptResults(results, concepts) {
     const fileSizeKB = getFileSizeInKB(result.exchange.archivePath);
     const totalLines = await countLines(result.exchange.archivePath);
     const lineRange = `${result.exchange.lineStart}-${result.exchange.lineEnd}`;
+    if (result.copies) output += `   ${copiesNote(result.copies)}
+`;
     output += `   Lines ${lineRange} in ${result.exchange.archivePath} (${fileSizeKB}KB, ${totalLines} lines)
 
 `;
@@ -27366,7 +27417,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               results: results.map((r) => ({
                 exchange: r.exchange,
                 similarity: r.similarity,
-                snippet: r.snippet
+                snippet: r.snippet,
+                copies: r.copies
               })),
               count: results.length,
               mode: params.mode

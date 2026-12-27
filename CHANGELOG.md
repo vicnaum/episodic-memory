@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1-local.5] - unreleased
+
+### Changed
+- Search shows each text once, at its newest place, with "also in N copies" (forks, resumed and copied sessions), and still fills the requested number.
+- Tool inputs and results are no longer stored in the database, only name, order, error flag and time. The archived transcripts keep them.
+
+### Added
+- `episodic-memory index --compact`: one-time clean-up of an older database. Removes stored tool inputs and results, groups copies, packs the vectors (search reads every vector block, even nearly empty ones) and gives the space back.
+
 ## [1.6.1-local.4] - 2026-12-27
 
 ### Fixed

@@ -1,9 +1,18 @@
 import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
+import { createHash } from 'crypto';
 import * as sqliteVec from 'sqlite-vec';
 import { getDbPath } from './paths.js';
 import { EMBEDDING_VERSION } from './embedding-migration.js';
+/** The same text in forked, resumed or copied sessions has the same hash; search shows it once. */
+export function textHash(user, assistant) {
+    return createHash('md5').update(user.trim()).update('\0').update(assistant.trim()).digest('hex');
+}
+export const VECTOR_TABLE = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_exchanges USING vec0(
+  id TEXT PRIMARY KEY,
+  embedding FLOAT[384]
+)`;
 export function migrateSchema(db) {
     const columns = db.prepare(`SELECT name FROM pragma_table_info('exchanges')`).all();
     const columnNames = new Set(columns.map(c => c.name));
@@ -23,6 +32,8 @@ export function migrateSchema(db) {
         { name: 'thinking_disabled', sql: 'ALTER TABLE exchanges ADD COLUMN thinking_disabled BOOLEAN' },
         { name: 'thinking_triggers', sql: 'ALTER TABLE exchanges ADD COLUMN thinking_triggers TEXT' },
         { name: 'embedding_version', sql: 'ALTER TABLE exchanges ADD COLUMN embedding_version INTEGER NOT NULL DEFAULT 0' },
+        // Rows from before stay NULL until `index --compact`; search hashes them on the fly.
+        { name: 'text_hash', sql: 'ALTER TABLE exchanges ADD COLUMN text_hash TEXT' },
     ];
     let migrated = false;
     for (const migration of migrations) {
@@ -104,6 +115,7 @@ export function initDatabase() {
     db.pragma('journal_mode = WAL');
     db.pragma('busy_timeout = 5000');
     db.pragma('foreign_keys = ON');
+    db.function('text_hash', { deterministic: true }, (user, assistant) => textHash(String(user), String(assistant)));
     // Create exchanges table
     db.exec(`
     CREATE TABLE IF NOT EXISTS exchanges (
@@ -130,7 +142,8 @@ export function initDatabase() {
       thinking_level TEXT,
       thinking_disabled BOOLEAN,
       thinking_triggers TEXT,
-      embedding_version INTEGER NOT NULL DEFAULT 0
+      embedding_version INTEGER NOT NULL DEFAULT 0,
+      text_hash TEXT
     )
   `);
     // Create tool_calls table.
@@ -150,12 +163,7 @@ export function initDatabase() {
     )
   `);
     // Create vector search index
-    db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS vec_exchanges USING vec0(
-      id TEXT PRIMARY KEY,
-      embedding FLOAT[384]
-    )
-  `);
+    db.exec(VECTOR_TABLE);
     // Run migrations first
     migrateSchema(db);
     // Create indexes (after migrations ensure columns exist)
@@ -167,6 +175,9 @@ export function initDatabase() {
   `);
     db.exec(`
     CREATE INDEX IF NOT EXISTS idx_archive_path ON exchanges(archive_path)
+  `);
+    db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_text_hash ON exchanges(text_hash)
   `);
     db.exec(`
     CREATE INDEX IF NOT EXISTS idx_project ON exchanges(project)
@@ -194,10 +205,10 @@ export function insertExchange(db, exchange, embedding, toolNames) {
     INSERT OR REPLACE INTO exchanges
     (id, project, timestamp, user_message, assistant_message, archive_path, line_start, line_end, last_indexed,
      parent_uuid, is_sidechain, harness, session_id, cwd, git_branch, claude_version, agent_version, model, model_provider,
-     thinking_level, thinking_disabled, thinking_triggers, embedding_version)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     thinking_level, thinking_disabled, thinking_triggers, embedding_version, text_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-    stmt.run(exchange.id, exchange.project, exchange.timestamp, exchange.userMessage, exchange.assistantMessage, exchange.archivePath, exchange.lineStart, exchange.lineEnd, now, exchange.parentUuid || null, exchange.isSidechain ? 1 : 0, exchange.harness || 'claude', exchange.sessionId || null, exchange.cwd || null, exchange.gitBranch || null, exchange.claudeVersion || null, exchange.agentVersion || exchange.claudeVersion || null, exchange.model || null, exchange.modelProvider || null, exchange.thinkingLevel || null, exchange.thinkingDisabled ? 1 : 0, exchange.thinkingTriggers || null, EMBEDDING_VERSION);
+    stmt.run(exchange.id, exchange.project, exchange.timestamp, exchange.userMessage, exchange.assistantMessage, exchange.archivePath, exchange.lineStart, exchange.lineEnd, now, exchange.parentUuid || null, exchange.isSidechain ? 1 : 0, exchange.harness || 'claude', exchange.sessionId || null, exchange.cwd || null, exchange.gitBranch || null, exchange.claudeVersion || null, exchange.agentVersion || exchange.claudeVersion || null, exchange.model || null, exchange.modelProvider || null, exchange.thinkingLevel || null, exchange.thinkingDisabled ? 1 : 0, exchange.thinkingTriggers || null, EMBEDDING_VERSION, textHash(exchange.userMessage, exchange.assistantMessage));
     // Insert into vector table (delete first since virtual tables don't support REPLACE)
     const delStmt = db.prepare(`DELETE FROM vec_exchanges WHERE id = ?`);
     delStmt.run(exchange.id);
@@ -208,13 +219,14 @@ export function insertExchange(db, exchange, embedding, toolNames) {
     vecStmt.run(exchange.id, Buffer.from(new Float32Array(embedding).buffer));
     // Insert tool calls if present
     if (exchange.toolCalls && exchange.toolCalls.length > 0) {
+        // Inputs and results are not stored: nothing reads them back, and the archived transcript has them.
         const toolStmt = db.prepare(`
       INSERT OR REPLACE INTO tool_calls
-      (id, exchange_id, tool_name, tool_input, tool_result, is_error, timestamp)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      (id, exchange_id, tool_name, is_error, timestamp)
+      VALUES (?, ?, ?, ?, ?)
     `);
         for (const toolCall of exchange.toolCalls) {
-            toolStmt.run(toolCall.id, toolCall.exchangeId, toolCall.toolName, toolCall.toolInput ? JSON.stringify(toolCall.toolInput) : null, toolCall.toolResult || null, toolCall.isError ? 1 : 0, toolCall.timestamp);
+            toolStmt.run(toolCall.id, toolCall.exchangeId, toolCall.toolName, toolCall.isError ? 1 : 0, toolCall.timestamp);
         }
     }
 }

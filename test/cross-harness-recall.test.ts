@@ -50,6 +50,7 @@ describe('cross-harness recall', () => {
     const codexExchange: ConversationExchange = {
       ...base,
       id: 'codex-memory',
+      assistantMessage: 'Remember shared-cross-harness-marker in Codex',
       project: 'codex-project',
       archivePath: codexPath,
       harness: 'codex',

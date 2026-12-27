@@ -1,4 +1,4 @@
-import { initDatabase } from './db.js';
+import { initDatabase, textHash } from './db.js';
 import { initEmbeddings, generateQueryEmbedding } from './embeddings.js';
 import { isErroredSentinel } from './summary-sentinel.js';
 import fs from 'fs';
@@ -151,7 +151,33 @@ function validateISODate(dateStr, paramName) {
         throw new Error(`Invalid ${paramName} date: "${dateStr}". Not a valid calendar date.`);
     }
 }
-export async function searchConversations(query, options = {}) {
+const CANDIDATE_COLUMNS = `e.id, e.archive_path, e.timestamp, e.is_sidechain,
+        COALESCE(e.text_hash, text_hash(e.user_message, e.assistant_message)) AS hash`;
+const MAX_K = 4096; // sqlite-vec's limit
+/** Candidates arrive best first; the first of a text decides its rank, the others are its copies. */
+function addTo(groups, row) {
+    const group = groups.get(row.hash);
+    if (group)
+        group.members.set(row.id, row);
+    else
+        groups.set(row.hash, { best: row, members: new Map([[row.id, row]]) });
+}
+/** Main thread before subagents, then the latest. Forks keep the original timestamps, so the file decides. */
+function newest(members) {
+    const age = (row) => {
+        try {
+            return fs.statSync(row.archive_path).mtimeMs;
+        }
+        catch {
+            return 0;
+        }
+    };
+    return [...members].map(row => ({ row, age: age(row) })).sort((a, b) => a.row.is_sidechain - b.row.is_sidechain ||
+        (a.row.timestamp === b.row.timestamp ? 0 : a.row.timestamp < b.row.timestamp ? 1 : -1) ||
+        b.age - a.age)[0].row;
+}
+export async function searchConversations(query, options = {}, everyCopy = false // all places of each text, for matching several concepts within one conversation
+) {
     const { limit = 10, mode = 'both', after, before } = options;
     const includeSidechains = options.include_sidechains !== false;
     const sidechainClause = includeSidechains ? '' : 'AND e.is_sidechain = 0';
@@ -161,65 +187,75 @@ export async function searchConversations(query, options = {}) {
     if (before)
         validateISODate(before, '--before');
     const db = initDatabase();
-    let results = [];
     const { sql: filterClause, params: filterParams } = buildSearchFilters(options);
-    if (mode === 'vector' || mode === 'both') {
-        // Vector similarity search.
-        // vec0 applies KNN before the WHERE clause and before our sidechain
-        // de-rank, so we over-fetch candidates and trim after the final ordering.
-        await initEmbeddings();
-        const queryEmbedding = await generateQueryEmbedding(query);
-        const k = limit * 3;
-        const stmt = db.prepare(`
-      SELECT
-        ${EXCHANGE_SELECT_COLUMNS},
-        vec.distance
-      FROM vec_exchanges AS vec
-      JOIN exchanges AS e ON vec.id = e.id
-      WHERE vec.embedding MATCH ?
-        AND k = ?
-        ${sidechainClause}
-        ${filterClause}
-      ORDER BY (vec.distance + e.is_sidechain * ?) ASC
-    `);
-        results = stmt.all(Buffer.from(new Float32Array(queryEmbedding).buffer), k, ...filterParams, SIDECHAIN_DISTANCE_PENALTY);
-        if (results.length > limit) {
-            results = results.slice(0, limit);
-        }
-    }
-    if (mode === 'text' || mode === 'both') {
-        // Text search: AND of per-token LIKE patterns so multi-word queries match
-        // when every term appears somewhere in the exchange (any order, either field).
-        // See #127 — whole-query contiguous substring matching returned empty for
-        // typical multi-word searches that are not verbatim phrases. Sidechain rows
-        // are de-ranked (ordered after main-thread rows), not excluded (#128).
-        const { sql: textMatchSql, params: textMatchParams } = buildTextMatchClause(query);
-        const textStmt = db.prepare(`
-      SELECT
-        ${EXCHANGE_SELECT_COLUMNS},
-        0 as distance
-      FROM exchanges AS e
-      WHERE ${textMatchSql}
-        ${sidechainClause}
-        ${filterClause}
-      ORDER BY e.is_sidechain ASC, e.timestamp DESC
-      LIMIT ?
-    `);
-        const textResults = textStmt.all(...textMatchParams, ...filterParams, limit);
-        if (mode === 'both') {
-            // Merge and deduplicate by ID
-            const seenIds = new Set(results.map(r => r.id));
-            for (const textResult of textResults) {
-                if (!seenIds.has(textResult.id)) {
-                    results.push(textResult);
+    const results = [];
+    try {
+        let found = [];
+        if (mode === 'vector' || mode === 'both') {
+            // vec0 applies KNN before the WHERE clause, and copies of one text are neighbours of equal
+            // distance. So fetch more until enough different texts are left, or everything was seen.
+            await initEmbeddings();
+            const vector = Buffer.from(new Float32Array(await generateQueryEmbedding(query)).buffer);
+            const stmt = db.prepare(`
+        SELECT ${CANDIDATE_COLUMNS}, vec.distance
+        FROM vec_exchanges AS vec
+        JOIN exchanges AS e ON vec.id = e.id
+        WHERE vec.embedding MATCH ?
+          AND k = ?
+          ${sidechainClause}
+          ${filterClause}
+        ORDER BY (vec.distance + e.is_sidechain * ?) ASC
+      `);
+            const { total } = db.prepare('SELECT count(*) AS total FROM vec_exchanges_rowids').get();
+            for (let k = Math.min(Math.max(limit * 5, 50), MAX_K);; k = Math.min(k * 4, MAX_K)) {
+                const groups = new Map();
+                for (const row of stmt.all(vector, k, ...filterParams, SIDECHAIN_DISTANCE_PENALTY)) {
+                    addTo(groups, row);
                 }
+                found = [...groups.values()].slice(0, limit);
+                if (groups.size >= limit || k >= total || k >= MAX_K)
+                    break;
             }
         }
-        else {
-            results = textResults;
+        if (mode === 'text' || mode === 'both') {
+            // Text search: AND of per-token LIKE patterns so multi-word queries match
+            // when every term appears somewhere in the exchange (any order, either field).
+            // See #127 — whole-query contiguous substring matching returned empty for
+            // typical multi-word searches that are not verbatim phrases. Sidechain rows
+            // are de-ranked (ordered after main-thread rows), not excluded (#128).
+            const { sql: textMatchSql, params: textMatchParams } = buildTextMatchClause(query);
+            const rows = db.prepare(`
+        SELECT ${CANDIDATE_COLUMNS}, 0 AS distance
+        FROM exchanges AS e
+        WHERE ${textMatchSql}
+          ${sidechainClause}
+          ${filterClause}
+        ORDER BY e.is_sidechain ASC, e.timestamp DESC
+      `).iterate(...textMatchParams, ...filterParams);
+            const groups = new Map();
+            for (const row of rows) {
+                if (groups.size >= limit && !groups.has(row.hash))
+                    break;
+                addTo(groups, row);
+            }
+            const seen = new Set(found.map(group => group.best.hash));
+            found.push(...[...groups.values()].filter(group => !seen.has(group.best.hash)));
+        }
+        const copies = db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
+      WHERE e.text_hash = ? ${sidechainClause} ${filterClause}`);
+        const full = db.prepare(`SELECT ${EXCHANGE_SELECT_COLUMNS} FROM exchanges AS e WHERE e.id = ?`);
+        for (const { best, members } of found) {
+            for (const row of copies.all(best.hash, ...filterParams))
+                members.set(row.id, row);
+            for (const { id } of everyCopy ? members.values() : [newest(members.values())]) {
+                results.push({ ...full.get(id), distance: best.distance,
+                    copies: everyCopy ? undefined : members.size - 1 });
+            }
         }
     }
-    db.close();
+    finally {
+        db.close();
+    }
     return results.map((row) => {
         const exchange = exchangeFromRow(row);
         // Try to load summary if available. Skip error sentinels (#96) so failed
@@ -239,6 +275,7 @@ export async function searchConversations(query, options = {}) {
             exchange,
             similarity: mode === 'text' ? undefined : l2DistanceToCosineSimilarity(row.distance),
             snippet,
+            copies: row.copies,
             summary
         };
     });
@@ -261,6 +298,9 @@ async function countLines(filePath) {
     catch (error) {
         return 0; // Return 0 if file can't be read
     }
+}
+function copiesNote(copies) {
+    return `Newest place, also in ${copies} ${copies === 1 ? 'copy' : 'copies'}`;
 }
 // Helper function to get file size in KB
 function getFileSizeInKB(filePath) {
@@ -308,6 +348,8 @@ export async function formatResults(results) {
         const fileSizeKB = getFileSizeInKB(result.exchange.archivePath);
         const totalLines = await countLines(result.exchange.archivePath);
         const lineRange = `${result.exchange.lineStart}-${result.exchange.lineEnd}`;
+        if (result.copies)
+            output += `   ${copiesNote(result.copies)}\n`;
         // File information with metadata (clean format for smart tool selection)
         output += `   Lines ${lineRange} in ${result.exchange.archivePath} (${fileSizeKB}KB, ${totalLines} lines)\n\n`;
     }
@@ -319,7 +361,7 @@ export async function searchMultipleConcepts(concepts, options = {}) {
         return [];
     }
     // Search for each concept independently
-    const conceptResults = await Promise.all(concepts.map(concept => searchConversations(concept, { ...options, limit: limit * 5, mode: 'vector' })));
+    const conceptResults = await Promise.all(concepts.map(concept => searchConversations(concept, { ...options, limit: limit * 5, mode: 'vector' }, true)));
     // Build map of conversation path -> array of results (one per concept)
     const conversationMap = new Map();
     conceptResults.forEach((results, conceptIndex) => {
@@ -331,32 +373,41 @@ export async function searchMultipleConcepts(concepts, options = {}) {
             conversationMap.get(key).push({ ...result, conceptIndex });
         });
     });
-    // Find conversations that match ALL concepts
-    const multiConceptResults = [];
+    // Find conversations that match ALL concepts. Forks match with the same texts: they are one result.
+    const multiConceptResults = new Map();
+    const age = (file) => {
+        try {
+            return fs.statSync(file).mtimeMs;
+        }
+        catch {
+            return 0;
+        }
+    };
     for (const [archivePath, results] of conversationMap.entries()) {
         // Check if all concepts are represented
         const representedConcepts = new Set(results.map(r => r.conceptIndex));
         if (representedConcepts.size === concepts.length) {
             // All concepts found in this conversation
-            const conceptSimilarities = concepts.map((_concept, index) => {
-                const result = results.find(r => r.conceptIndex === index);
-                return result?.similarity || 0;
-            });
+            const matches = concepts.map((_concept, index) => results.find(r => r.conceptIndex === index));
+            const conceptSimilarities = matches.map(match => match.similarity || 0);
             const averageSimilarity = conceptSimilarities.reduce((sum, sim) => sum + sim, 0) / conceptSimilarities.length;
             // Use the first result's exchange data (they're all from the same conversation)
             const firstResult = results[0];
-            multiConceptResults.push({
-                exchange: firstResult.exchange,
-                snippet: firstResult.snippet,
+            const texts = matches.map(m => textHash(m.exchange.userMessage, m.exchange.assistantMessage)).join();
+            const other = multiConceptResults.get(texts);
+            const show = other && age(other.exchange.archivePath) >= age(archivePath) ? other : firstResult;
+            multiConceptResults.set(texts, {
+                exchange: show.exchange,
+                snippet: show.snippet,
                 conceptSimilarities,
-                averageSimilarity
+                averageSimilarity,
+                copies: other ? other.copies + 1 : 0
             });
         }
     }
     // Sort by average similarity (highest first)
-    multiConceptResults.sort((a, b) => b.averageSimilarity - a.averageSimilarity);
-    // Apply limit
-    return multiConceptResults.slice(0, limit);
+    return [...multiConceptResults.values()].sort((a, b) => b.averageSimilarity - a.averageSimilarity)
+        .slice(0, limit);
 }
 export async function formatMultiConceptResults(results, concepts) {
     if (results.length === 0) {
@@ -392,6 +443,8 @@ export async function formatMultiConceptResults(results, concepts) {
         const fileSizeKB = getFileSizeInKB(result.exchange.archivePath);
         const totalLines = await countLines(result.exchange.archivePath);
         const lineRange = `${result.exchange.lineStart}-${result.exchange.lineEnd}`;
+        if (result.copies)
+            output += `   ${copiesNote(result.copies)}\n`;
         // File information with metadata (clean format for smart tool selection)
         output += `   Lines ${lineRange} in ${result.exchange.archivePath} (${fileSizeKB}KB, ${totalLines} lines)\n\n`;
     }

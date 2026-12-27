@@ -47,6 +47,7 @@ export interface SearchResult {
   exchange: ConversationExchange;
   similarity: number;
   snippet: string;
+  copies?: number; // the same text in other places (forks, resumed or copied sessions)
 }
 
 export interface MultiConceptResult {
@@ -54,4 +55,5 @@ export interface MultiConceptResult {
   snippet: string;
   conceptSimilarities: number[];
   averageSimilarity: number;
+  copies?: number; // other conversations with the same matching texts
 }

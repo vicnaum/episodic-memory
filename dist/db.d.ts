@@ -1,5 +1,8 @@
 import Database from 'better-sqlite3';
 import { ConversationExchange } from './types.js';
+/** The same text in forked, resumed or copied sessions has the same hash; search shows it once. */
+export declare function textHash(user: string, assistant: string): string;
+export declare const VECTOR_TABLE = "CREATE VIRTUAL TABLE IF NOT EXISTS vec_exchanges USING vec0(\n  id TEXT PRIMARY KEY,\n  embedding FLOAT[384]\n)";
 export declare function migrateSchema(db: Database.Database): void;
 /**
  * Earlier versions created `tool_calls` with a plain

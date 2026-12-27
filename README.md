@@ -376,6 +376,7 @@ Common operations:
 - `--cleanup` - Index all unprocessed conversations
 - `--verify` - Check index health
 - `--repair` - Fix detected issues
+- `--compact` - Shrink an older database once: drop stored tool inputs/results, group copies, pack vectors
 
 ### `episodic-memory search`
 

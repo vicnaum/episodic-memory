@@ -65,6 +65,11 @@ async function main() {
         await indexUnprocessed(concurrency, noSummaries);
         break;
 
+      case 'compact':
+        const { compactDatabase } = await import('./compact.js');
+        compactDatabase();
+        break;
+
       case 'verify':
         console.log('Verifying conversation index...');
         const issues = await verifyIndex();

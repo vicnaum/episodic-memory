@@ -36,10 +36,12 @@ export interface SearchResult {
     exchange: ConversationExchange;
     similarity: number;
     snippet: string;
+    copies?: number;
 }
 export interface MultiConceptResult {
     exchange: ConversationExchange;
     snippet: string;
     conceptSimilarities: number[];
     averageSimilarity: number;
+    copies?: number;
 }

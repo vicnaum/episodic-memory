@@ -39,7 +39,7 @@ export declare function buildTextMatchClause(query: string): {
  * the L2 distance returned by sqlite-vec satisfies the unit-vector identity.
  */
 export declare function l2DistanceToCosineSimilarity(distance: number): number;
-export declare function searchConversations(query: string, options?: SearchOptions): Promise<SearchResult[]>;
+export declare function searchConversations(query: string, options?: SearchOptions, everyCopy?: boolean): Promise<SearchResult[]>;
 export declare function formatResults(results: Array<SearchResult & {
     summary?: string;
 }>): Promise<string>;

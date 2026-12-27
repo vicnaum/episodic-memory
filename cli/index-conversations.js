@@ -54,6 +54,7 @@ COMMANDS:
   --session ID   Index specific session (used by hook)
   --verify       Check index health
   --repair       Fix detected issues
+  --compact      Shrink an older database: drop stored tool inputs/results, group copies
   --rebuild      Delete DB and re-index everything (requires confirmation)
 
 OPTIONS:
@@ -122,6 +123,10 @@ async function main() {
 
       case '--repair':
         await runScript('repair', args);
+        break;
+
+      case '--compact':
+        await runScript('compact', args);
         break;
 
       case '--rebuild':
