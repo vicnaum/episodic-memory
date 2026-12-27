@@ -7,6 +7,7 @@ export declare function shouldQueueForSummary(file: string): boolean;
 export declare class SummaryBatch {
     private root;
     stopped: boolean;
+    calls: number;
     private running;
     constructor(root: string);
     write(source: string, exchanges: ConversationExchange[]): Promise<boolean>;

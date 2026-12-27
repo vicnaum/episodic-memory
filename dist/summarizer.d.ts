@@ -55,8 +55,7 @@ export declare function shouldSkipReentrantSync(): boolean;
  */
 export declare function summaryTimeoutMs(): number;
 /**
- * Thrown when a Claude summarizer query exceeds summaryTimeoutMs(). Deliberately
- * A timeout surfaces as a
+ * Thrown when a Claude summarizer query exceeds summaryTimeoutMs(). It surfaces as a
  * failure sentinel and is not retried in a loop (#160).
  */
 export declare class SummarizerTimeoutError extends Error {

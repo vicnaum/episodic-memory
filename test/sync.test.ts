@@ -279,21 +279,21 @@ describe('sync command', () => {
       utimesSync(join(sourceDir, 'project-a', `${id}.jsonl`), 1, 1);
     }
 
-    // First sync: sentinel up to summaryLimit (default 10).
+    // Empty notes consume no model budget.
     const r1 = await syncConversations(sourceDir, destDir, { skipIndex: true });
     expect(r1.copied).toBe(zeroExchangeFileCount);
     expect(r1.summarized).toBe(0);
 
     const sentinelsAfter1 = readdirSync(join(destDir, 'project-a'))
       .filter(f => f.endsWith('-summary.txt'));
-    expect(sentinelsAfter1.length).toBeGreaterThanOrEqual(10);
+    expect(sentinelsAfter1.length).toBe(zeroExchangeFileCount);
 
     // Sentinels must be empty — that's how future syncs know to skip the file.
     for (const s of sentinelsAfter1) {
       expect(statSync(join(destDir, 'project-a', s)).size).toBe(0);
     }
 
-    // Second sync drains the rest. Before the fix the same 10 would re-queue forever.
+    // Second sync should reuse all the sentinels.
     const r2 = await syncConversations(sourceDir, destDir, { skipIndex: true });
     expect(r2.summarized).toBe(0);
 

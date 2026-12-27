@@ -57,6 +57,7 @@ function publish(file: string, value: string) {
 // CLI writers hold the sync lock. Identical texts can still be in the same parallel batch.
 export class SummaryBatch {
   stopped = false;
+  calls = 0;
   private running = new Map<string, Promise<string>>();
   constructor(private root: string) {}
 
@@ -84,6 +85,7 @@ export class SummaryBatch {
         if (this.stopped) return false;
         let pending = this.running.get(hash);
         if (!pending) {
+          this.calls++;
           pending = summarizeConversation(exchanges);
           this.running.set(hash, pending);
         }

@@ -34,6 +34,14 @@ export function copyIfNewer(src, dest) {
     if (old && old.size === before.size && Math.abs(old.mtimeMs - before.mtimeMs) < 1 &&
         before.ctimeMs <= old.ctimeMs)
         return 'same';
+    if (old && old.size === before.size && prefix(dest, src)) {
+        const after = fs.statSync(src);
+        if (after.ino !== before.ino || after.ctimeMs !== before.ctimeMs) {
+            throw new Error('Transcript changed during comparison');
+        }
+        fs.utimesSync(dest, before.atimeMs / 1000, Math.ceil(before.mtimeMs) / 1000);
+        return 'same';
+    }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const temp = dest + '.tmp.' + randomUUID();
     try {

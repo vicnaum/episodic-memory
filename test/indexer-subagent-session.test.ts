@@ -96,3 +96,40 @@ it.each(['sync','index'])('preserves diverging generations and retries failed %s
     summary:'s'.repeat(501)} as any]);
   expect(output).toContain('s'.repeat(399)+'…');
 });
+
+it('skips identical legacy archives with newer timestamps, and clears marker work', async () => {
+  write('same', turn('one'));
+  write('marked',turn('Only use NO_INSIGHTS_FOUND'));
+  await syncConversations(projects, archive);
+  const file = join(archive,'p','same.jsonl');
+  fs.utimesSync(file, new Date(), new Date());
+  expect(fs.existsSync(join(archive,'p','marked.jsonl.pending'))).toBe(false);
+  const result = await syncConversations(projects, archive);
+  expect(result).toMatchObject({copied:0, indexed:0});
+  expect(embed).toHaveBeenCalledTimes(1);
+  const db = new Database(dbPath, {readonly:true});
+  expect(db.prepare('EXPLAIN QUERY PLAN SELECT id FROM exchanges WHERE archive_path=?').get(file))
+    .toMatchObject({detail:expect.stringContaining('idx_archive_path')});
+  db.close();
+});
+
+it('charges the limit only for model calls', async () => {
+  for (let i=0;i<12;i++) write('a'+i, turn('tiny'));
+  write('z',turn('request'.repeat(100)));
+  const result = await syncConversations(projects,archive,{summaryLimit:1,skipIndex:true});
+  expect(result.summarized).toBe(13);
+  expect(query).toHaveBeenCalledTimes(1);
+});
+
+it.each(['You need to log in to manage your quota.', 'exit'])('counts malformed responses and process errors per file: %s', async response => {
+  write('a',turn('bad'.repeat(200)));
+  write('b',turn('good'.repeat(200)));
+  vi.mocked(query).mockImplementationOnce(async function*() {
+    if (response === 'exit') throw new Error('Claude Code process exited with code 1');
+    yield {type:'result',subtype:'success',result:response} as any;
+  } as any);
+  const run = () => syncConversations(projects,archive,{skipIndex:true});
+  expect((await run()).summarized).toBe(1);
+  expect((await run()).errors).toHaveLength(0);
+  expect(query).toHaveBeenCalledTimes(2);
+});

@@ -56,6 +56,7 @@ function publish(file, value) {
 export class SummaryBatch {
     root;
     stopped = false;
+    calls = 0;
     running = new Map();
     constructor(root) {
         this.root = root;
@@ -87,6 +88,7 @@ export class SummaryBatch {
                     return false;
                 let pending = this.running.get(hash);
                 if (!pending) {
+                    this.calls++;
                     pending = summarizeConversation(exchanges);
                     this.running.set(hash, pending);
                 }

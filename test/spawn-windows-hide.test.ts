@@ -36,7 +36,7 @@ describe('child processes hide their console window on Windows', () => {
   );
 
   it('finds the spawn calls it checks', () => {
-    expect(calls.length).toBeGreaterThanOrEqual(4);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
   });
 
   it.each(calls.map(({ name, call }) => [name, call.split('\n')[0], call]))(

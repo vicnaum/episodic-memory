@@ -41,7 +41,7 @@ export async function indexConversations(
             const needsIndex = change !== 'same' || !known.has(file) || fs.existsSync(file + '.pending');
             const needsSummary = !noSummaries && !summaries.stopped &&
               shouldQueueForSummary(file.replace(/\.jsonl$/, '-summary.txt'));
-            if ((!needsIndex && !needsSummary) || shouldSkipConversation(file)) continue;
+            if ((!needsIndex && !needsSummary) || shouldSkipConversation(file, true)) continue;
             exchanges = await parseConversation(file, project, file);
             if (needsSummary) {
               pending.push(summaries.write(file, exchanges).then(() => {}).catch(error => {

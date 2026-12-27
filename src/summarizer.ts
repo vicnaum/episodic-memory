@@ -78,7 +78,7 @@ export function isAuthFailure(error: unknown): boolean {
 }
 
 export function stopsSummaryBatch(error: unknown): boolean {
-  return isAuthFailure(error) || isProcessExitFailure(error) ||
+  return isAuthFailure(error) ||
     /\b(403|429|529|ENOENT|EACCES|EAGAIN|EMFILE)\b|spawn|not logged in|please (?:run )?\/?login|rate[_ -]?limit|usage limit|hit your .*limit|hit your limit|reached your .*limit|login required|log in|sign in|authentication failed|out of .*usage|quota|invalid api key|credit balance|overloaded/i.test(String(error));
 }
 
@@ -140,8 +140,7 @@ export function summaryTimeoutMs(): number {
 }
 
 /**
- * Thrown when a Claude summarizer query exceeds summaryTimeoutMs(). Deliberately
- * A timeout surfaces as a
+ * Thrown when a Claude summarizer query exceeds summaryTimeoutMs(). It surfaces as a
  * failure sentinel and is not retried in a loop (#160).
  */
 export class SummarizerTimeoutError extends Error {
@@ -358,6 +357,9 @@ ${wrapTranscript(formatConversationText(exchanges))}
 ${TRANSCRIPT_IS_DATA}`;
   const result = await runSummarizerQuery(query as SummarizerQueryFn, prompt,
     buildSummarizerQueryOptions(), summaryTimeoutMs());
-  if (stopsSummaryBatch(result) && !result.includes('<summary>')) throw new Error(result);
+  // Plain prose about an auth issue is a malformed summary, not an SDK failure.
+  if (/^(?:not logged in\b|please run \/login\b|you['’]ve hit your .*limit|usage limit reached|API Error: (?:401|403|429|529)\b)/i.test(result.trim())) {
+    throw new Error(result);
+  }
   return extractSummary(result);
 }

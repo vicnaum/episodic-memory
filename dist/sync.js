@@ -21,7 +21,12 @@ const MARKER_SCAN_CHUNK_BYTES = 1 << 20; // 1 MiB
  * Streaming confirms cleanliness at any size, and a real read error now
  * fails CLOSED (skip) rather than open.
  */
-export function shouldSkipConversation(filePath) {
+export function shouldSkipConversation(filePath, clearPending = false) {
+    function excluded() {
+        if (clearPending && fs.existsSync(filePath + '.pending'))
+            fs.unlinkSync(filePath + '.pending');
+        return true;
+    }
     const maxMarkerLen = Math.max(...EXCLUSION_MARKERS.map(m => m.length));
     let fd;
     try {
@@ -33,12 +38,12 @@ export function shouldSkipConversation(filePath) {
         while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
             const window = carry + decoder.write(buf.subarray(0, bytesRead));
             if (EXCLUSION_MARKERS.some(marker => window.includes(marker))) {
-                return true;
+                return excluded();
             }
             carry = window.slice(Math.max(0, window.length - (maxMarkerLen - 1)));
         }
         const tail = carry + decoder.end();
-        return EXCLUSION_MARKERS.some(marker => tail.includes(marker));
+        return EXCLUSION_MARKERS.some(marker => tail.includes(marker)) && excluded();
     }
     catch {
         return true; // fail closed (#152)
@@ -175,11 +180,13 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                     result.copied++;
                 else
                     result.skipped++;
-                if (change !== 'same' || fs.existsSync(destFile + '.pending')) {
+                const needsIndex = !options.skipIndex && (change !== 'same' || fs.existsSync(destFile + '.pending'));
+                const needsSummary = !options.skipSummaries && shouldQueueForSummary(destFile.replace(/\.jsonl$/, '-summary.txt'));
+                if ((needsIndex || needsSummary) && shouldSkipConversation(destFile, true))
+                    continue;
+                if (needsIndex)
                     filesToIndex.set(destFile, change === 'append');
-                }
-                if (!options.skipSummaries && shouldQueueForSummary(destFile.replace(/\.jsonl$/, '-summary.txt')) &&
-                    !shouldSkipConversation(destFile))
+                if (needsSummary)
                     filesToSummarize.push(destFile);
             }
             catch (error) {
@@ -223,10 +230,6 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
             const { indexFile } = await import('./index-file.js');
             for (const [file, append] of filesToIndex) {
                 try {
-                    // Check for DO NOT INDEX marker
-                    if (shouldSkipConversation(file)) {
-                        continue; // Skip indexing but file is already copied
-                    }
                     const project = path.relative(destDir, file).split(path.sep)[0];
                     const exchanges = await parseConversation(file, project, file);
                     const counts = await indexFile(db, file, exchanges, append, generateExchangeEmbedding);
@@ -250,8 +253,9 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
     if (!options.skipSummaries && filesToSummarize.length > 0) {
         const { parseConversation } = await import('./parser.js');
         const batch = options.batch ?? new SummaryBatch(destDir);
-        for (const file of filesToSummarize.slice(0, options.summaryLimit ?? 10)) {
-            if (batch.stopped)
+        const stopAfter = batch.calls + (options.summaryLimit ?? 10);
+        for (const file of filesToSummarize) {
+            if (batch.stopped || batch.calls >= stopAfter)
                 break;
             try {
                 const project = path.relative(destDir, file).split(path.sep)[0];

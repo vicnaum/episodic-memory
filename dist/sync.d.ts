@@ -8,7 +8,7 @@ import { SummaryBatch } from './summary-sentinel.js';
  * Streaming confirms cleanliness at any size, and a real read error now
  * fails CLOSED (skip) rather than open.
  */
-export declare function shouldSkipConversation(filePath: string): boolean;
+export declare function shouldSkipConversation(filePath: string, clearPending?: boolean): boolean;
 export interface SyncResult {
     copied: number;
     skipped: number;
