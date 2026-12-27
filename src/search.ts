@@ -183,12 +183,23 @@ type Group = { best: Candidate; members: Map<string, Candidate> };
 const CANDIDATE_COLUMNS = `e.id, e.archive_path, e.timestamp, e.is_sidechain,
         COALESCE(e.text_hash, text_hash(e.user_message, e.assistant_message)) AS hash`;
 const MAX_K = 4096; // sqlite-vec's limit
+const FEW = 1000; // so many filtered rows are measured one by one, without the vector index
 
 /** Candidates arrive best first; the first of a text decides its rank, the others are its copies. */
 function addTo(groups: Map<string, Group>, row: Candidate): void {
   const group = groups.get(row.hash);
   if (group) group.members.set(row.id, row);
   else groups.set(row.hash, { best: row, members: new Map([[row.id, row]]) });
+}
+
+/** The first `limit` different texts of rows that come best first. */
+function collect(rows: Iterable<Candidate>, limit: number): Group[] {
+  const groups = new Map<string, Group>();
+  for (const row of rows) {
+    if (groups.size >= limit && !groups.has(row.hash)) break;
+    addTo(groups, row);
+  }
+  return [...groups.values()];
 }
 
 /** Main thread before subagents, then the latest. Forks keep the original timestamps, so the file decides. */
@@ -238,13 +249,27 @@ export async function searchConversations(
         ORDER BY (vec.distance + e.is_sidechain * ?) ASC
       `);
       const { total } = db.prepare('SELECT count(*) AS total FROM vec_exchanges_rowids').get() as { total: number };
-      for (let k = Math.min(Math.max(limit * 5, 50), MAX_K); ; k = Math.min(k * 4, MAX_K)) {
+      // Measures every row that passes the filters. `from` says which table leads.
+      const exact = (from: string) => collect(db.prepare(`
+        SELECT ${CANDIDATE_COLUMNS}, vec_distance_L2(vec.embedding, ?) AS distance
+        FROM ${from} ON e.id = vec.id
+        WHERE 1 ${sidechainClause} ${filterClause}
+        ORDER BY (distance + e.is_sidechain * ?) ASC
+      `).iterate(vector, ...filterParams, SIDECHAIN_DISTANCE_PENALTY) as Iterable<Candidate>, limit);
+      const few = filterClause !== '' && (db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM exchanges AS e
+        WHERE 1 ${sidechainClause} ${filterClause} LIMIT ${FEW + 1})`).get(...filterParams) as { n: number }).n <= FEW;
+      if (few) found = exact('exchanges AS e CROSS JOIN vec_exchanges AS vec');
+      else for (let k = Math.min(Math.max(limit * 5, 50), MAX_K); ; k = Math.min(k * 4, MAX_K)) {
         const groups = new Map<string, Group>();
         for (const row of stmt.all(vector, k, ...filterParams, SIDECHAIN_DISTANCE_PENALTY)) {
           addTo(groups, row as Candidate);
         }
         found = [...groups.values()].slice(0, limit);
-        if (groups.size >= limit || k >= total || k >= MAX_K) break;
+        if (groups.size >= limit || k >= total) break;
+        if (k < MAX_K) continue;
+        // The nearest 4096 are nearly all copies or outside the filters: measure every vector instead.
+        found = exact('vec_exchanges AS vec CROSS JOIN exchanges AS e');
+        break;
       }
     }
 
@@ -263,17 +288,20 @@ export async function searchConversations(
           ${filterClause}
         ORDER BY e.is_sidechain ASC, e.timestamp DESC
       `).iterate(...textMatchParams, ...filterParams);
-      const groups = new Map<string, Group>();
-      for (const row of rows as Iterable<Candidate>) {
-        if (groups.size >= limit && !groups.has(row.hash)) break;
-        addTo(groups, row);
-      }
       const seen = new Set(found.map(group => group.best.hash));
-      found.push(...[...groups.values()].filter(group => !seen.has(group.best.hash)));
+      found.push(...collect(rows as Iterable<Candidate>, limit).filter(group => !seen.has(group.best.hash)));
     }
 
     const copies = db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
       WHERE e.text_hash = ? ${sidechainClause} ${filterClause}`);
+    // Rows from before `index --compact` have no hash to look up: one pass over them finds their copies.
+    if (found.length && db.prepare('SELECT 1 FROM exchanges WHERE text_hash IS NULL LIMIT 1').get()) {
+      const byHash = new Map(found.map(group => [group.best.hash, group]));
+      for (const row of db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
+        WHERE e.text_hash IS NULL ${sidechainClause} ${filterClause}`).iterate(...filterParams) as Iterable<Candidate>) {
+        byHash.get(row.hash)?.members.set(row.id, row);
+      }
+    }
     const full = db.prepare(`SELECT ${EXCHANGE_SELECT_COLUMNS} FROM exchanges AS e WHERE e.id = ?`);
     for (const { best, members } of found) {
       for (const row of copies.all(best.hash, ...filterParams) as Candidate[]) members.set(row.id, row);

@@ -25168,10 +25168,19 @@ function validateISODate(dateStr, paramName) {
 var CANDIDATE_COLUMNS = `e.id, e.archive_path, e.timestamp, e.is_sidechain,
         COALESCE(e.text_hash, text_hash(e.user_message, e.assistant_message)) AS hash`;
 var MAX_K = 4096;
+var FEW = 1e3;
 function addTo(groups, row) {
   const group = groups.get(row.hash);
   if (group) group.members.set(row.id, row);
   else groups.set(row.hash, { best: row, members: /* @__PURE__ */ new Map([[row.id, row]]) });
+}
+function collect(rows, limit) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    if (groups.size >= limit && !groups.has(row.hash)) break;
+    addTo(groups, row);
+  }
+  return [...groups.values()];
 }
 function newest(members) {
   const age = (row) => {
@@ -25208,13 +25217,25 @@ async function searchConversations(query, options = {}, everyCopy = false) {
         ORDER BY (vec.distance + e.is_sidechain * ?) ASC
       `);
       const { total } = db.prepare("SELECT count(*) AS total FROM vec_exchanges_rowids").get();
-      for (let k2 = Math.min(Math.max(limit * 5, 50), MAX_K); ; k2 = Math.min(k2 * 4, MAX_K)) {
+      const exact = (from) => collect(db.prepare(`
+        SELECT ${CANDIDATE_COLUMNS}, vec_distance_L2(vec.embedding, ?) AS distance
+        FROM ${from} ON e.id = vec.id
+        WHERE 1 ${sidechainClause} ${filterClause}
+        ORDER BY (distance + e.is_sidechain * ?) ASC
+      `).iterate(vector, ...filterParams, SIDECHAIN_DISTANCE_PENALTY), limit);
+      const few = filterClause !== "" && db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM exchanges AS e
+        WHERE 1 ${sidechainClause} ${filterClause} LIMIT ${FEW + 1})`).get(...filterParams).n <= FEW;
+      if (few) found = exact("exchanges AS e CROSS JOIN vec_exchanges AS vec");
+      else for (let k2 = Math.min(Math.max(limit * 5, 50), MAX_K); ; k2 = Math.min(k2 * 4, MAX_K)) {
         const groups = /* @__PURE__ */ new Map();
         for (const row of stmt.all(vector, k2, ...filterParams, SIDECHAIN_DISTANCE_PENALTY)) {
           addTo(groups, row);
         }
         found = [...groups.values()].slice(0, limit);
-        if (groups.size >= limit || k2 >= total || k2 >= MAX_K) break;
+        if (groups.size >= limit || k2 >= total) break;
+        if (k2 < MAX_K) continue;
+        found = exact("vec_exchanges AS vec CROSS JOIN exchanges AS e");
+        break;
       }
     }
     if (mode === "text" || mode === "both") {
@@ -25227,16 +25248,18 @@ async function searchConversations(query, options = {}, everyCopy = false) {
           ${filterClause}
         ORDER BY e.is_sidechain ASC, e.timestamp DESC
       `).iterate(...textMatchParams, ...filterParams);
-      const groups = /* @__PURE__ */ new Map();
-      for (const row of rows) {
-        if (groups.size >= limit && !groups.has(row.hash)) break;
-        addTo(groups, row);
-      }
       const seen = new Set(found.map((group) => group.best.hash));
-      found.push(...[...groups.values()].filter((group) => !seen.has(group.best.hash)));
+      found.push(...collect(rows, limit).filter((group) => !seen.has(group.best.hash)));
     }
     const copies = db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
       WHERE e.text_hash = ? ${sidechainClause} ${filterClause}`);
+    if (found.length && db.prepare("SELECT 1 FROM exchanges WHERE text_hash IS NULL LIMIT 1").get()) {
+      const byHash = new Map(found.map((group) => [group.best.hash, group]));
+      for (const row of db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
+        WHERE e.text_hash IS NULL ${sidechainClause} ${filterClause}`).iterate(...filterParams)) {
+        byHash.get(row.hash)?.members.set(row.id, row);
+      }
+    }
     const full = db.prepare(`SELECT ${EXCHANGE_SELECT_COLUMNS} FROM exchanges AS e WHERE e.id = ?`);
     for (const { best, members } of found) {
       for (const row of copies.all(best.hash, ...filterParams)) members.set(row.id, row);

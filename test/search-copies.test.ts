@@ -55,6 +55,36 @@ it.each(['vector', 'text', 'both'] as const)('shows a text once, at its newest p
   expect(text).not.toContain('also in 0');
 });
 
+it('finds a match behind more than 4096 nearer rows that are filtered out or copies', async () => {
+  const db = initDatabase();
+  db.transaction(() => {
+    for (let i = 0; i < 4100; i++) {
+      insertExchange(db, { id: 'n' + i, project: 'other', timestamp: '2026-01-01T00:00:00Z', userMessage: 'near @1',
+        assistantMessage: 'answer', archivePath: join(dir, 'none.jsonl'), lineStart: 1, lineEnd: 2 } as any, vector('@1'));
+    }
+  })();
+  db.close();
+  add('wanted', 'far @50', { project: 'mine' });
+  expect(files(await searchConversations('q @1', { mode: 'vector', limit: 1, project: 'mine' }))).toEqual(['wanted']);
+  const all = await searchConversations('q @1', { mode: 'vector', limit: 2 });
+  expect(files(all)).toEqual(['none', 'wanted']);
+  expect(all[0].copies).toBe(4099);
+});
+
+it('counts copies without a stored hash, wherever they are', async () => {
+  add('a', 'topic one', { timestamp: '2025-01-01T00:00:00Z' });
+  add('b', 'topic two', { timestamp: '2024-01-01T00:00:00Z' });
+  add('c', 'topic one', { id: 'plain', timestamp: '2023-01-01T00:00:00Z' });
+  add('d', 'topic one', { id: 'elsewhere', timestamp: '2023-01-01T00:00:00Z', project: 'other' });
+  const db = initDatabase();
+  db.exec("UPDATE exchanges SET text_hash = NULL WHERE id IN ('plain', 'elsewhere')");
+  db.close();
+  const one = async (project?: string) => (await searchConversations('topic', { mode: 'text', limit: 1, project }))
+    .map(r => [...files([r]), r.copies]);
+  expect(await one()).toEqual([['a', 2]]);
+  expect(await one('p')).toEqual([['a', 1]]);
+});
+
 it('counts only copies that pass the filters, and prefers the main thread over a subagent copy', async () => {
   add('a', 'topic @1', { project: 'one' });
   add('b', 'topic @1', { project: 'two' }, 9000);
