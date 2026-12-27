@@ -46,6 +46,20 @@ it('lets timers run while it walks unchanged files', async () => {
   expect(ticks).toBeGreaterThan(5);
 });
 
+it('closes every transcript it only looked into', async () => {
+  for (let i = 0; i < 5; i++) write('f' + i, 'question '.repeat(30000));
+  const streams: fs.ReadStream[] = [];
+  const create = fs.createReadStream;
+  vi.spyOn(fs, 'createReadStream').mockImplementation(((...args: any[]) => {
+    const stream = (create as any)(...args);
+    streams.push(stream);
+    return stream;
+  }) as any);
+  await syncConversations(source, archive, { skipIndex: true, skipSummaries: true });
+  expect(streams).toHaveLength(5);
+  await vi.waitFor(() => expect(streams.every(stream => stream.closed)).toBe(true));
+});
+
 it('stops between two files when the lock is lost', async () => {
   for (const name of ['a', 'b', 'c', 'd']) write(name);
   let calls = 0;

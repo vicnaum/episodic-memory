@@ -132,7 +132,9 @@ export function lockLost(handle) {
             handle.lost = fs.statSync(`${handle.path}.lock`).ino !== handle.inode;
         }
         catch (err) {
-            handle.lost = err.code === 'ENOENT';
+            if (err.code !== 'ENOENT')
+                return true; // can't tell whose it is: write nothing, remove nothing
+            handle.lost = true;
         }
     }
     return handle.lost;

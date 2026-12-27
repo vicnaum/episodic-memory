@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, chmodSync, renameSync, utimesSync } from 'fs';
+import fs from 'fs';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { pathToFileURL } from 'url';
@@ -251,6 +252,18 @@ describe('file-lock — a holder too busy to renew its lock', () => {
     expect(run(true).stderr).toBe('');
     expect(existsSync(`${lockPath}.lock`)).toBe(true);
     expect(readLockHolder(lockPath)).toBe(PID);
+  });
+
+  it('stops when it cannot tell whose lock it is, and removes nothing', async () => {
+    const handle = acquireFileLock(lockPath)!;
+    const stat = vi.spyOn(fs, 'statSync').mockImplementation(() => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); });
+    await expect(breathe(handle)).rejects.toThrow(LockLostError);
+    releaseFileLock(handle);
+    stat.mockRestore();
+    expect(existsSync(`${lockPath}.lock`)).toBe(true);
+    await breathe(handle);   // readable again, and still ours
+    releaseFileLock(handle);
+    expect(existsSync(`${lockPath}.lock`)).toBe(false);
   });
 
   it('a lock that cannot be renewed is noticed without a crash', async () => {

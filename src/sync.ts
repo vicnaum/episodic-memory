@@ -71,9 +71,10 @@ async function hasExclusionMarker(filePath: string, pause: () => Promise<void>):
  * up on a later sync once it has content, since its mtime keeps advancing.
  */
 async function hasConversationContent(filePath: string): Promise<boolean> {
+  const input = fs.createReadStream(filePath);
   try {
     // Line by line: the first message is near the start, however long the file is.
-    for await (const line of readline.createInterface({ input: fs.createReadStream(filePath), crlfDelay: Infinity })) {
+    for await (const line of readline.createInterface({ input, crlfDelay: Infinity })) {
       if (!line.trim()) continue;
       try {
         const parsed = JSON.parse(line);
@@ -109,6 +110,8 @@ async function hasConversationContent(filePath: string): Promise<boolean> {
   } catch {
     // If we can't read the file, let the normal pipeline handle it
     return true;
+  } finally {
+    input.destroy(); // leaving the loop early only pauses it
   }
 }
 
