@@ -17,6 +17,12 @@ export function markKeywordsComplete(db) {
 }
 /** Create the index tables. Safe to repeat. */
 export function createSearchTables(db) {
+    // One at a time and before the tables: each reads every exchange, and others wait to write meanwhile.
+    // The first has everything a search filters by. A common word is in most texts, and reading their full rows takes seconds.
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_text_filters
+    ON exchanges(text_hash, is_sidechain, project, timestamp, session_id, git_branch)`);
+    // Without this one, every look for stale rows reads the whole table.
+    db.exec('CREATE INDEX IF NOT EXISTS idx_embedding_version ON exchanges(embedding_version)');
     db.transaction(() => {
         db.exec(`
       CREATE TABLE IF NOT EXISTS search_texts (
@@ -37,11 +43,6 @@ export function createSearchTables(db) {
         tokenize = 'porter unicode61'
       );
       CREATE TABLE IF NOT EXISTS search_state (name TEXT PRIMARY KEY);
-      -- Everything a search filters by: a common word is in most texts, and reading their full rows takes seconds.
-      CREATE INDEX IF NOT EXISTS idx_text_filters
-        ON exchanges(text_hash, is_sidechain, project, timestamp, session_id, git_branch);
-      -- Without it, every look for stale rows reads the whole table.
-      CREATE INDEX IF NOT EXISTS idx_embedding_version ON exchanges(embedding_version);
     `);
     }).immediate();
 }

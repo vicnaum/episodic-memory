@@ -24823,6 +24823,9 @@ function markKeywordsComplete(db) {
   db.prepare(`INSERT OR IGNORE INTO search_state (name) VALUES ('keywords')`).run();
 }
 function createSearchTables(db) {
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_text_filters
+    ON exchanges(text_hash, is_sidechain, project, timestamp, session_id, git_branch)`);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_embedding_version ON exchanges(embedding_version)");
   db.transaction(() => {
     db.exec(`
       CREATE TABLE IF NOT EXISTS search_texts (
@@ -24843,11 +24846,6 @@ function createSearchTables(db) {
         tokenize = 'porter unicode61'
       );
       CREATE TABLE IF NOT EXISTS search_state (name TEXT PRIMARY KEY);
-      -- Everything a search filters by: a common word is in most texts, and reading their full rows takes seconds.
-      CREATE INDEX IF NOT EXISTS idx_text_filters
-        ON exchanges(text_hash, is_sidechain, project, timestamp, session_id, git_branch);
-      -- Without it, every look for stale rows reads the whole table.
-      CREATE INDEX IF NOT EXISTS idx_embedding_version ON exchanges(embedding_version);
     `);
   }).immediate();
 }
