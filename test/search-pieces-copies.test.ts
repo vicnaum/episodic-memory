@@ -16,7 +16,7 @@ vi.mock('../src/embeddings.js', () => ({
 }));
 
 import { initDatabase, insertExchange, deleteExchange } from '../src/db.js';
-import { countStale, hasPiecesPerExchange, runMigrationBatch, upgradeSearchIndex } from '../src/embedding-migration.js';
+import { countStale, hasPiecesPerExchange, MARK_COPIES, runMigrationBatch, upgradeSearchIndex } from '../src/embedding-migration.js';
 import { keywordsComplete, searchIndexOn } from '../src/search-index.js';
 import { isIdentifier, searchConversations } from '../src/search.js';
 import { embedExchange } from '../src/index-file.js';
@@ -242,4 +242,8 @@ it('puts texts with an identifier before those that only seem close, and leaves 
   await add('wanted', 'fixed in 9221c38b4 @90');
   expect(await ids('9221c38b4', { limit: 3 })).toContain('wanted');
   expect((await ids('9221c38b4', { limit: 3 }))[0]).toBe('wanted');
+});
+
+it('finds the copies of a text by its hash, not by going through all stale rows', () => {
+  expect(JSON.stringify(db.prepare('EXPLAIN QUERY PLAN ' + MARK_COPIES).all(2, 'x', 1))).toContain('text_hash=?');
 });
