@@ -6,7 +6,7 @@ import { getDbPath, getArchiveDir, statIfExists } from './paths.js';
 import fs from 'fs';
 import path from 'path';
 import { getSyncLockPath } from './logging.js';
-import { acquireFileLock, readLockHolder, releaseFileLock } from './file-lock.js';
+import { acquireFileLock, breathe, LockLostError, readLockHolder, releaseFileLock } from './file-lock.js';
 
 const command = process.argv[2];
 
@@ -48,6 +48,7 @@ function getNoSummaries(): boolean {
 
 const concurrency = getConcurrency();
 const noSummaries = getNoSummaries();
+const pause = () => breathe(syncLock);
 
 async function main() {
   try {
@@ -58,11 +59,11 @@ async function main() {
           console.error('Usage: index-cli index-session <session-id>');
           process.exit(1);
         }
-        await indexSession(sessionId, concurrency, noSummaries);
+        await indexSession(sessionId, concurrency, noSummaries, pause);
         break;
 
       case 'index-cleanup':
-        await indexUnprocessed(concurrency, noSummaries);
+        await indexUnprocessed(concurrency, noSummaries, pause);
         break;
 
       case 'compact':
@@ -133,15 +134,19 @@ async function main() {
 
         // Re-index everything
         console.log('Re-indexing all conversations...');
-        await indexConversations(undefined, undefined, concurrency, noSummaries);
+        await indexConversations(undefined, undefined, concurrency, noSummaries, undefined, pause);
         break;
 
       case 'index-all':
       default:
-        await indexConversations(undefined, undefined, concurrency, noSummaries);
+        await indexConversations(undefined, undefined, concurrency, noSummaries, undefined, pause);
         break;
     }
   } catch (error) {
+    if (error instanceof LockLostError) {
+      console.error('episodic-memory: another sync took over; this run stops');
+      process.exit(0);
+    }
     console.error('Error:', error);
     process.exit(1);
   }

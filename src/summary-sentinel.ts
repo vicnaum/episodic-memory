@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { createHash } from 'crypto';
 import type { ConversationExchange } from './types.js';
+import { breathe } from './file-lock.js';
 
 export const ERROR_MARKER = '__ERRORED__';
 export function formatErrorSentinel(error: unknown): string {
@@ -59,7 +60,14 @@ export class SummaryBatch {
   stopped = false;
   calls = 0;
   private running = new Map<string, Promise<string>>();
-  constructor(private root: string) {}
+  constructor(private root: string, private pause: () => Promise<void> = breathe) {}
+
+  /** A transcript that must not be summarized: not looked at again until it changes. */
+  exclude(source: string): void {
+    const file = source.replace(/\.jsonl$/, '-summary.txt');
+    const state: State = { version: version(fs.statSync(source)), attempts: 0, date: day(), empty: true };
+    publish(file + '.state', JSON.stringify(state));
+  }
 
   async write(source: string, exchanges: ConversationExchange[]): Promise<boolean> {
     const file = source.replace(/\.jsonl$/, '-summary.txt');
@@ -93,6 +101,7 @@ export class SummaryBatch {
           text = await pending;
           if (!text.trim() || isErroredSentinel(text)) throw new Error('Invalid summary');
         } catch (error) {
+          await this.pause();   // the model took time: write only while the lock is still ours
           if (stopsSummaryBatch(error)) this.stopped = true;
           else {
             state.attempts = (prior?.version === current ? prior.attempts : 0) + 1;
@@ -103,6 +112,7 @@ export class SummaryBatch {
         } finally {
           this.running.delete(hash);
         }
+        await this.pause();
         fs.mkdirSync(path.dirname(cache), { recursive: true });
         publish(cache, text);
       }

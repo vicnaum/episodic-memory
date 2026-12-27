@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, chmodSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, chmodSync, renameSync, utimesSync } from 'fs';
+import fs from 'fs';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { pathToFileURL } from 'url';
-import { acquireFileLock, releaseFileLock, readLockHolder } from '../src/file-lock.js';
+import { acquireFileLock, breathe, LockLostError, lockLost, releaseFileLock, readLockHolder } from '../src/file-lock.js';
 
 describe('file-lock — proper-lockfile wrapper (#97)', () => {
   let testDir: string;
@@ -23,7 +24,7 @@ describe('file-lock — proper-lockfile wrapper (#97)', () => {
     const first = acquireFileLock(lockPath);
     expect(first).not.toBeNull();
     expect(existsSync(lockPath)).toBe(true);
-    expect(readFileSync(lockPath, 'utf-8').trim()).toBe(String(process.pid));
+    expect(readLockHolder(lockPath)).toBe(process.pid);
     // proper-lockfile creates a .lock subdir as the actual mutex.
     expect(existsSync(`${lockPath}.lock`)).toBe(true);
 
@@ -166,5 +167,112 @@ describe('file-lock — concurrent contention under proper-lockfile atomicity', 
 
     const handle = acquireFileLock(lockPath);
     expect(handle).toBeNull();
+  });
+});
+
+describe('file-lock — a holder too busy to renew its lock', () => {
+  const HOUR = 3600_000;
+  const PID = 4242;
+  let testDir: string;
+  let lockPath: string;
+
+  beforeEach(() => {
+    testDir = mkdtempSync(join(tmpdir(), 'episodic-memory-file-lock-busy-'));
+    lockPath = join(testDir, 'busy.lock');
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    rmSync(testDir, { recursive: true, force: true });
+  });
+
+  /** A lock taken `held` ms ago by PID, which started a minute before, and last renewed `silent` ms ago. */
+  function heldBy(record: (started: number, taken: number) => string, held: number, silent = 20 * 60_000) {
+    const taken = Date.now() - held;
+    mkdirSync(`${lockPath}.lock`);
+    utimesSync(`${lockPath}.lock`, new Date(Date.now() - silent), new Date(Date.now() - silent));
+    writeFileSync(lockPath, record(taken - 60_000, taken));
+    utimesSync(lockPath, new Date(taken), new Date(taken));
+    return taken - 60_000;
+  }
+  const full = (started: number, taken: number) => `${PID}\n${started}\n${taken}`;
+  const onlyPid = () => String(PID);   // as versions before wrote it
+
+  it.each([['a full record', full], ['a record of an older version', onlyPid]])('keeps the lock of a running process: %s', (_name, record) => {
+    const started = heldBy(record, HOUR);
+    expect(acquireFileLock(lockPath, () => started + 900)).toBeNull();
+    expect(acquireFileLock(lockPath, () => undefined)).toBeNull();   // ps gave no answer
+    expect(readLockHolder(lockPath)).toBe(PID);
+  });
+
+  it.each([
+    ['the holder is dead', HOUR, () => null],
+    ['its PID belongs to a later process', HOUR, (started: number) => started + 10 * 60_000],
+    ['it has given no sign for more than four hours', 5 * HOUR, (started: number) => started],
+  ])('takes the lock over when %s', (_name, held, running) => {
+    const started = heldBy(full, held);
+    const handle = acquireFileLock(lockPath, () => running(started));
+    expect(readLockHolder(lockPath)).toBe(process.pid);
+    releaseFileLock(handle!);
+  });
+
+  it('tells real processes apart: this one runs, and the lock stays', () => {
+    const started = Date.now() - process.uptime() * 1000;
+    heldBy((_s, taken) => `${process.pid}\n${Math.round(started)}\n${taken}`, HOUR);
+    expect(acquireFileLock(lockPath)).toBeNull();
+  });
+
+  it('a holder that lost the lock stops at the next pause and leaves the files of the new holder', async () => {
+    const handle = acquireFileLock(lockPath)!;
+    await breathe(handle);
+    renameSync(`${lockPath}.lock`, `${lockPath}.old`);
+    mkdirSync(`${lockPath}.lock`);
+    writeFileSync(lockPath, String(PID));
+    await expect(breathe(handle)).rejects.toThrow(LockLostError);
+    releaseFileLock(handle);
+    expect(readLockHolder(lockPath)).toBe(PID);
+    expect(existsSync(`${lockPath}.lock`)).toBe(true);
+  });
+
+  it.each([['after a release', true], ['without one', false]])('a process that lost the lock leaves the new holder alone when it exits, %s', async (_name, release) => {
+    const { spawnSync } = await import('child_process');
+    const run = (steal: boolean) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'fs';
+      import { acquireFileLock, releaseFileLock } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist', 'file-lock.js')).href)};
+      const lock = ${JSON.stringify(lockPath)};
+      const handle = acquireFileLock(lock);
+      if (${steal}) {
+        fs.renameSync(lock + '.lock', lock + '.old');
+        fs.mkdirSync(lock + '.lock');
+        fs.writeFileSync(lock, '${PID}');
+      }
+      if (${release}) releaseFileLock(handle);
+    `], { encoding: 'utf-8' });
+    expect(run(false).stderr).toBe('');
+    expect(existsSync(`${lockPath}.lock`)).toBe(false);   // its own lock is removed as before
+    expect(run(true).stderr).toBe('');
+    expect(existsSync(`${lockPath}.lock`)).toBe(true);
+    expect(readLockHolder(lockPath)).toBe(PID);
+  });
+
+  it('stops when it cannot tell whose lock it is, and removes nothing', async () => {
+    const handle = acquireFileLock(lockPath)!;
+    const stat = vi.spyOn(fs, 'statSync').mockImplementation(() => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); });
+    await expect(breathe(handle)).rejects.toThrow(LockLostError);
+    releaseFileLock(handle);
+    stat.mockRestore();
+    expect(existsSync(`${lockPath}.lock`)).toBe(true);
+    await breathe(handle);   // readable again, and still ours
+    releaseFileLock(handle);
+    expect(existsSync(`${lockPath}.lock`)).toBe(false);
+  });
+
+  it('a lock that cannot be renewed is noticed without a crash', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const handle = acquireFileLock(lockPath)!;
+    expect(lockLost(handle)).toBe(false);
+    rmSync(`${lockPath}.lock`, { recursive: true });
+    vi.advanceTimersByTime(6 * 60_000);
+    await vi.waitFor(() => expect(handle.lost).toBe(true));
+    await expect(breathe(handle)).rejects.toThrow(LockLostError);
   });
 });
