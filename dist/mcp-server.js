@@ -24843,6 +24843,9 @@ function createSearchTables(db) {
         tokenize = 'porter unicode61'
       );
       CREATE TABLE IF NOT EXISTS search_state (name TEXT PRIMARY KEY);
+      -- Everything a search filters by: a common word is in most texts, and reading their full rows takes seconds.
+      CREATE INDEX IF NOT EXISTS idx_text_filters
+        ON exchanges(text_hash, is_sidechain, project, timestamp, session_id, git_branch);
       -- Without it, every look for stale rows reads the whole table.
       CREATE INDEX IF NOT EXISTS idx_embedding_version ON exchanges(embedding_version);
     `);
@@ -25306,15 +25309,23 @@ function byMeaning(db, vector, limit, filter) {
 function byKeywords(db, query, limit, filter) {
   const match = ftsQuery(query);
   if (!match) return [];
-  return collect(db.prepare(`
-    SELECT ${CANDIDATE_COLUMNS}, NULL AS distance
+  const ranked = db.prepare(`
+    SELECT t.text_hash
     FROM texts_fts
     CROSS JOIN search_texts AS t ON t.key = texts_fts.rowid
-    CROSS JOIN exchanges AS e ON e.text_hash = t.text_hash
+    CROSS JOIN exchanges AS e INDEXED BY idx_text_filters ON e.text_hash = t.text_hash
     WHERE texts_fts MATCH ?
       ${filter.sql}
     ORDER BY e.is_sidechain ASC, bm25(texts_fts)
-  `).iterate(match, ...filter.params), limit);
+  `).pluck().iterate(match, ...filter.params);
+  const hashes = /* @__PURE__ */ new Set();
+  for (const hash2 of ranked) {
+    if (hashes.size >= limit) break;
+    hashes.add(hash2);
+  }
+  const rows = db.prepare(`SELECT ${CANDIDATE_COLUMNS}, NULL AS distance FROM exchanges AS e
+    WHERE e.text_hash = ? ${filter.sql}`);
+  return [...hashes].flatMap((hash2) => collect(rows.all(hash2, ...filter.params), 1));
 }
 function byExactText(db, query, limit, filter) {
   const { sql, params } = buildTextMatchClause(query);

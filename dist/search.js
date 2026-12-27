@@ -265,15 +265,25 @@ function byKeywords(db, query, limit, filter) {
     const match = ftsQuery(query);
     if (!match)
         return [];
-    return collect(db.prepare(`
-    SELECT ${CANDIDATE_COLUMNS}, NULL AS distance
+    const ranked = db.prepare(`
+    SELECT t.text_hash
     FROM texts_fts
     CROSS JOIN search_texts AS t ON t.key = texts_fts.rowid
-    CROSS JOIN exchanges AS e ON e.text_hash = t.text_hash
+    CROSS JOIN exchanges AS e INDEXED BY idx_text_filters ON e.text_hash = t.text_hash
     WHERE texts_fts MATCH ?
       ${filter.sql}
     ORDER BY e.is_sidechain ASC, bm25(texts_fts)
-  `).iterate(match, ...filter.params), limit);
+  `).pluck().iterate(match, ...filter.params);
+    const hashes = new Set();
+    for (const hash of ranked) {
+        if (hashes.size >= limit)
+            break;
+        hashes.add(hash);
+    }
+    // Only now the rows themselves, for the few texts that are left.
+    const rows = db.prepare(`SELECT ${CANDIDATE_COLUMNS}, NULL AS distance FROM exchanges AS e
+    WHERE e.text_hash = ? ${filter.sql}`);
+    return [...hashes].flatMap(hash => collect(rows.all(hash, ...filter.params), 1));
 }
 /**
  * Texts that contain every word of the query, in any order and either message, newest first.

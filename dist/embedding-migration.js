@@ -64,7 +64,7 @@ export function hasPiecesPerExchange(db) {
 async function takeOverPieces(db, pause) {
     // Version 2 only: a row stored again since then has another text, and the pieces are of the old one.
     const pick = db.prepare(`SELECT id, text_hash, user_message, assistant_message FROM exchanges
-    WHERE id > ? AND embedding_version = 2 AND id IN (SELECT exchange_id FROM exchange_pieces) ORDER BY id LIMIT 200`);
+    WHERE id > ? AND embedding_version = 2 AND id IN (SELECT exchange_id FROM exchange_pieces) ORDER BY id LIMIT 40`);
     const vectors = db.prepare(`SELECT v.embedding FROM exchange_pieces p JOIN vec_pieces v ON v.rowid = p.piece_id
     WHERE p.exchange_id = ? ORDER BY p.piece_index`).pluck();
     for (let last = '';;) {
@@ -86,7 +86,7 @@ async function takeOverPieces(db, pause) {
 }
 async function addAllKeywords(db, pause) {
     const pick = db.prepare(`SELECT rowid AS n, text_hash, user_message, assistant_message FROM exchanges
-    WHERE rowid > ? ORDER BY rowid LIMIT 200`);
+    WHERE rowid > ? ORDER BY rowid LIMIT 40`);
     for (let last = 0;;) {
         const rows = pick.all(last);
         if (rows.length === 0)
