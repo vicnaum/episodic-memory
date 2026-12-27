@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.1-local.5] - unreleased
+## [1.6.1-local.5] - 2026-12-27
 
 ### Changed
 - Search shows each text once, at its newest place, with "also in N copies" (forks, resumed and copied sessions), and still fills the requested number.
