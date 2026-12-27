@@ -3,7 +3,7 @@ import { verifyIndex, repairIndex } from './verify.js';
 import { indexSession, indexUnprocessed, indexConversations } from './indexer.js';
 import { initDatabase } from './db.js';
 import { getDbPath, getArchiveDir, getIndexDir, statIfExists } from './paths.js';
-import { generateEmbedding, initEmbeddings } from './embeddings.js';
+import { generateEmbedding } from './embeddings.js';
 import { countStale, getMigrationLockPath, runMigrationBatch, upgradeSearchIndex } from './embedding-migration.js';
 import fs from 'fs';
 import path from 'path';
@@ -73,15 +73,17 @@ async function upgradeSearch() {
   const db = initDatabase();
   try {
     console.log('Adding every text to the keyword index...');
-    let switchedOn = await upgradeSearchIndex(db, getIndexDir(), pause);
-    let left = countStale(db);
-    if (switchedOn && left) await initEmbeddings();
-    while (left || !switchedOn) {
-      const done = switchedOn ? await runMigrationBatch(db, getIndexDir(), 2000, generateEmbedding, pause) : null;
-      if (done === null) await new Promise(resolve => setTimeout(resolve, 5000));   // a sync is at it
-      if (!switchedOn) switchedOn = await upgradeSearchIndex(db, getIndexDir(), pause);
-      left = countStale(db);
-      if (switchedOn && done !== null) console.log(`${new Date().toLocaleTimeString()}: ${left} exchanges left`);
+    const wait = async () => {
+      if (!waiting) console.log('A sync is updating the index right now; waiting for it...');
+      waiting = true;
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    };
+    let waiting = false;
+    while (!await upgradeSearchIndex(db, getIndexDir(), pause)) await wait();
+    for (let left = countStale(db); left; left = countStale(db)) {
+      // In portions, so that the migration lock is never held for hours.
+      if (await runMigrationBatch(db, getIndexDir(), 2000, generateEmbedding, pause) === null) await wait();
+      else console.log(`${new Date().toLocaleTimeString()}: ${countStale(db)} exchanges left`);
     }
     console.log('The search index is complete.');
   } finally {

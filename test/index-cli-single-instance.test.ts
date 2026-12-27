@@ -4,7 +4,9 @@ import { mkdtempSync, mkdirSync, readdirSync, rmSync, existsSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
+import Database from 'better-sqlite3';
 import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../src/file-lock.js';
+import { initDatabase, insertExchange } from '../src/db.js';
 
 /**
  * index-cli and sync-cli write the same index and archive. Hold the real
@@ -21,10 +23,10 @@ interface RunResult {
 }
 
 describe('--help', () => {
-  const COMMANDS = ['', '--compact', '--rebuild', '--repair', '--verify', '--cleanup', '--session'];
+  const COMMANDS = ['', '--compact', '--upgrade-search', '--rebuild', '--repair', '--verify', '--cleanup', '--session'];
   it.each([
     ...COMMANDS.flatMap(command => [['cli/index-conversations.js', command, '--help'], ['cli/index-conversations.js', command, '-h']]),
-    ...['compact', 'rebuild', 'index-all', ''].map(command => ['dist/index-cli.js', command, '--help']),
+    ...['compact', 'upgrade-search', 'rebuild', 'index-all', ''].map(command => ['dist/index-cli.js', command, '--help']),
   ])('only explains: %s %s %s', (script, command, help) => {
     const dir = mkdtempSync(join(tmpdir(), 'episodic-memory-help-'));
     try {
@@ -83,6 +85,29 @@ describe('index-cli single-instance lock (#97)', () => {
       heldLock = null;
     }
     try { rmSync(testDir, { recursive: true, force: true }); } catch {}
+  });
+
+  it('upgrades an older database by command while a sync holds its lock, and compact waits for the upgrade', () => {
+    const file = envOverrides.TEST_DB_PATH;
+    process.env.EPISODIC_MEMORY_DB_PATH = file;
+    let db = initDatabase();
+    insertExchange(db, { id: 'a', project: 'p', timestamp: 't', userMessage: 'walrus', assistantMessage: 'short', archivePath: '/x',
+      lineStart: 1, lineEnd: 2 } as any, new Array(384).fill(0.1));
+    db.exec(`DROP TABLE search_state; DROP TABLE search_texts; DROP TABLE text_pieces; DROP TABLE vec_text_pieces;
+      DROP TABLE texts_fts; UPDATE exchanges SET embedding_version = 1`);
+    db.close();
+    delete process.env.EPISODIC_MEMORY_DB_PATH;
+    heldLock = acquireFileLock(lockPath);
+    const result = runIndexCli(['upgrade-search']);
+    expect(result.stdout).toContain('The search index is complete.');
+    db = new Database(file);
+    expect(db.prepare('SELECT embedding_version FROM exchanges').pluck().all()).toEqual([2]);
+    db.close();
+    releaseFileLock(heldLock!);
+    heldLock = acquireFileLock(join(testDir, 'config', 'conversation-index', '.embedding-migration.lock'));
+    const refused = runIndexCli(['compact']);
+    expect([refused.status, refused.stderr]).toEqual([1, expect.stringContaining('try again')]);
+    expect(existsSync(lockPath)).toBe(false);
   });
 
   it('skips `index-all --no-summaries` with status 0 while the sync lock is held', () => {
