@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'child_process';
-import { mkdtempSync, mkdirSync, rmSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, existsSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
@@ -19,6 +19,28 @@ interface RunResult {
   stdout: string;
   stderr: string;
 }
+
+describe('--help', () => {
+  const COMMANDS = ['', '--compact', '--rebuild', '--repair', '--verify', '--cleanup', '--session'];
+  it.each([
+    ...COMMANDS.flatMap(command => [['cli/index-conversations.js', command, '--help'], ['cli/index-conversations.js', command, '-h']]),
+    ...['compact', 'rebuild', 'index-all', ''].map(command => ['dist/index-cli.js', command, '--help']),
+  ])('only explains: %s %s %s', (script, command, help) => {
+    const dir = mkdtempSync(join(tmpdir(), 'episodic-memory-help-'));
+    try {
+      const result = spawnSync(process.execPath, [join(REPO_ROOT, script), ...(command ? [command] : []), help], {
+        env: { ...process.env, EPISODIC_MEMORY_CONFIG_DIR: join(dir, 'config'), EPISODIC_MEMORY_DB_PATH: join(dir, 'db.sqlite'),
+          TEST_PROJECTS_DIR: join(dir, 'projects'), TEST_ARCHIVE_DIR: join(dir, 'archive') },
+        encoding: 'utf-8', timeout: 20_000, input: '',
+      });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(script.startsWith('cli') ? 'USAGE:' : 'episodic-memory index --help');
+      expect(readdirSync(dir)).toEqual([]);   // no database, lock, log or archive
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('index-cli single-instance lock (#97)', () => {
   let testDir: string;

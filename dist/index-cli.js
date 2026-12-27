@@ -7,6 +7,11 @@ import path from 'path';
 import { getSyncLockPath } from './logging.js';
 import { acquireFileLock, breathe, LockLostError, readLockHolder, releaseFileLock } from './file-lock.js';
 const command = process.argv[2];
+// Before the lock and the database: asking about a command must never start it.
+if (process.argv.slice(2).some(arg => arg === '--help' || arg === '-h')) {
+    console.log('Commands and options: episodic-memory index --help');
+    process.exit(0);
+}
 // Serialize the whole CLI with `sync-cli`: every command can initialize or
 // migrate the database, and rebuild also deletes the database and summaries.
 const syncLockPath = getSyncLockPath();

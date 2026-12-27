@@ -97,6 +97,12 @@ async function main() {
   const command = process.argv[2];
   const args = process.argv.slice(3);
 
+  // Wherever it stands: asking about a command must never start it.
+  if (args.includes('--help') || args.includes('-h')) {
+    showHelp();
+    return;
+  }
+
   try {
     switch (command) {
       case '--help':
