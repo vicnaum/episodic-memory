@@ -25034,11 +25034,10 @@ async function generateQueryEmbedding(query) {
 
 // src/summary-sentinel.ts
 var ERROR_MARKER = "__ERRORED__";
-var ERROR_MARKER_PREFIX = `${ERROR_MARKER}
-`;
 function isErroredSentinel(content) {
-  return content.startsWith(ERROR_MARKER_PREFIX);
+  return content.startsWith(ERROR_MARKER + "\n") || content.trim() === "Error: Unable to summarize conversation.";
 }
+var quiet = 6 * 36e5;
 
 // src/search.ts
 import fs3 from "fs";
@@ -25274,8 +25273,8 @@ async function formatResults(results) {
       output += ` - ${simPct}% match`;
     }
     output += "\n";
-    if (result.summary && result.summary.length < 300) {
-      output += `   ${result.summary}
+    if (result.summary) {
+      output += `   ${result.summary.length > 400 ? result.summary.slice(0, 399) + "\u2026" : result.summary}
 `;
     }
     output += `   "${result.snippet}"

@@ -1,3 +1,4 @@
+import { SummaryBatch } from './summary-sentinel.js';
 /**
  * Stream and scan for any exclusion marker, carrying an overlap between
  * chunks so a marker split across a boundary is still found. A single
@@ -19,6 +20,7 @@ export interface SyncResult {
     }>;
 }
 export interface SyncOptions {
+    batch?: SummaryBatch;
     skipIndex?: boolean;
     skipSummaries?: boolean;
     summaryLimit?: number;
@@ -34,9 +36,7 @@ export interface SyncOptions {
  * Why anyone wants this: summaries are display-only. search.ts reads
  * the `-summary.txt` sidecar solely to decorate result output; summary
  * text is never embedded and never searched, so skipping it leaves
- * recall untouched. The summarizer, by contrast, resumes each
- * conversation through the Claude Agent SDK, which spends the user's
- * Claude quota and can stall on a permission prompt.
+ * recall untouched.
  */
 export declare function buildSyncOptionsFromEnv(env: NodeJS.ProcessEnv): SyncOptions;
 export declare function extractSessionIdFromPath(filePath: string): string | null;

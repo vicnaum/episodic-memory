@@ -3,16 +3,15 @@ import path from 'path';
 import { StringDecoder } from 'string_decoder';
 import { SUMMARIZER_CONTEXT_MARKER } from './constants.js';
 import { getExcludedProjects, findJsonlFiles, statIfExists } from './paths.js';
-import { formatErrorSentinel, shouldQueueForSummary } from './summary-sentinel.js';
-import { getMaxMessageBytes, isOversizeExchange } from './message-size.js';
-import { cloneOrCopyFile } from './clone-file.js';
+import { SummaryBatch, shouldQueueForSummary } from './summary-sentinel.js';
+import { getMaxMessageBytes } from './message-size.js';
+import { copyIfNewer } from './archive.js';
 const EXCLUSION_MARKERS = [
     '<INSTRUCTIONS-TO-EPISODIC-MEMORY>DO NOT INDEX THIS CHAT</INSTRUCTIONS-TO-EPISODIC-MEMORY>',
     'Only use NO_INSIGHTS_FOUND',
     SUMMARIZER_CONTEXT_MARKER,
 ];
 const MARKER_SCAN_CHUNK_BYTES = 1 << 20; // 1 MiB
-const RENAME_RETRIES = 4;
 /**
  * Stream and scan for any exclusion marker, carrying an overlap between
  * chunks so a marker split across a boundary is still found. A single
@@ -117,58 +116,10 @@ function hasConversationContent(filePath) {
  * Why anyone wants this: summaries are display-only. search.ts reads
  * the `-summary.txt` sidecar solely to decorate result output; summary
  * text is never embedded and never searched, so skipping it leaves
- * recall untouched. The summarizer, by contrast, resumes each
- * conversation through the Claude Agent SDK, which spends the user's
- * Claude quota and can stall on a permission prompt.
+ * recall untouched.
  */
 export function buildSyncOptionsFromEnv(env) {
     return { skipSummaries: env.EPISODIC_MEMORY_SKIP_SUMMARIES === '1' };
-}
-function copyIfNewer(src, dest) {
-    // Ensure destination directory exists
-    const destDir = path.dirname(dest);
-    if (!fs.existsSync(destDir)) {
-        fs.mkdirSync(destDir, { recursive: true });
-    }
-    // Check if destination exists and is up-to-date
-    if (fs.existsSync(dest)) {
-        const srcStat = fs.statSync(src);
-        const destStat = fs.statSync(dest);
-        if (destStat.mtimeMs >= srcStat.mtimeMs) {
-            return false; // Dest is current, skip
-        }
-    }
-    // Atomic copy: temp file + rename. On Windows the rename throws (EPERM/EBUSY) while
-    // another process has the destination open; retry, then fall back to a direct copy,
-    // and always remove the temp file so a failure never leaves a full copy behind.
-    const tempDest = dest + '.tmp.' + process.pid;
-    try {
-        cloneOrCopyFile(src, tempDest); // copy-on-write clone where supported
-        for (let attempt = 0;; attempt++) {
-            try {
-                fs.renameSync(tempDest, dest); // Atomic on same filesystem
-                break;
-            }
-            catch (error) {
-                if (attempt >= RENAME_RETRIES) {
-                    fs.copyFileSync(src, dest);
-                    break;
-                }
-                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * (attempt + 1));
-            }
-        }
-    }
-    finally {
-        fs.rmSync(tempDest, { force: true });
-    }
-    // Preserve source mtime: harnesses without per-message timestamps (Cursor
-    // agent transcripts) fall back to file mtime. Round up to the next whole
-    // millisecond — utimes can't always represent the source's sub-millisecond
-    // precision, and a dest mtime even fractionally older would defeat the
-    // skip-if-current check above on every subsequent sync.
-    const srcStat = fs.statSync(src);
-    fs.utimesSync(dest, srcStat.atimeMs / 1000, Math.ceil(srcStat.mtimeMs) / 1000);
-    return true;
 }
 export function extractSessionIdFromPath(filePath) {
     // Extract session ID from Claude filename or Codex rollout filename.
@@ -193,7 +144,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
         return result;
     }
     // Collect files to index and summarize
-    const filesToIndex = [];
+    const filesToIndex = new Map();
     const filesToSummarize = [];
     // Walk source directory
     const projects = fs.readdirSync(sourceDir);
@@ -215,32 +166,21 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
             try {
                 // Skip message-less transcripts (summarizer-spawned stubs, sessions
                 // that haven't produced content yet) before they enter the archive.
-                if (!hasConversationContent(srcFile)) {
+                if (!fs.existsSync(destFile) && !hasConversationContent(srcFile)) {
                     result.skipped++;
                     continue;
                 }
-                const wasCopied = copyIfNewer(srcFile, destFile);
-                if (wasCopied) {
+                const change = copyIfNewer(srcFile, destFile);
+                if (change !== 'same')
                     result.copied++;
-                    filesToIndex.push(destFile);
-                }
-                else {
+                else
                     result.skipped++;
+                if (change !== 'same' || fs.existsSync(destFile + '.pending')) {
+                    filesToIndex.set(destFile, change === 'append');
                 }
-                // Check if this file needs a summary (whether newly copied or existing).
-                // shouldQueueForSummary skips files that already have a real summary or
-                // an empty zero-exchange sentinel, and retries stale error sentinels (#96).
-                if (!options.skipSummaries) {
-                    const summaryPath = destFile.replace('.jsonl', '-summary.txt');
-                    if (shouldQueueForSummary(summaryPath) && !shouldSkipConversation(destFile)) {
-                        // sessionId enables Claude session-resume summarization; when the
-                        // filename has no UUID to extract (e.g. subagent transcripts named
-                        // agent-<hex>.jsonl), queue anyway — summarizeConversation falls
-                        // back to summarizing from the transcript text.
-                        const sessionId = extractSessionIdFromPath(destFile) ?? undefined;
-                        filesToSummarize.push({ path: destFile, sessionId });
-                    }
-                }
+                if (!options.skipSummaries && shouldQueueForSummary(destFile.replace(/\.jsonl$/, '-summary.txt')) &&
+                    !shouldSkipConversation(destFile))
+                    filesToSummarize.push(destFile);
             }
             catch (error) {
                 result.errors.push({
@@ -251,7 +191,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
         }
     }
     // Index copied files (unless skipIndex is set)
-    if (!options.skipIndex && filesToIndex.length > 0) {
+    if (!options.skipIndex && filesToIndex.size > 0) {
         const { parseConversation } = await import('./parser.js');
         // Load the embedding backend first. It can fail on hosts where sharp's
         // native binding (pulled in transitively by @huggingface/transformers)
@@ -275,40 +215,22 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                 'indexing this run (copying and summaries still run). See the error above.');
         }
         if (embeddings) {
-            const { initDatabase, insertExchange } = await import('./db.js');
+            const { initDatabase } = await import('./db.js');
             const { generateExchangeEmbedding } = embeddings;
             const db = initDatabase();
             const maxMessageBytes = getMaxMessageBytes();
             let oversizeSkipped = 0;
-            for (const file of filesToIndex) {
+            const { indexFile } = await import('./index-file.js');
+            for (const [file, append] of filesToIndex) {
                 try {
                     // Check for DO NOT INDEX marker
                     if (shouldSkipConversation(file)) {
                         continue; // Skip indexing but file is already copied
                     }
-                    // High-water mark: index exchanges past the last line we've already
-                    // covered. Transcript JSONLs are append-only, so MAX(line_end) tells
-                    // us where to resume — without this, a grown transcript re-embeds
-                    // every exchange on every sync (#152). Ported from indexer.ts.
-                    const hw = db.prepare('SELECT COALESCE(MAX(line_end), 0) as maxLine FROM exchanges WHERE archive_path = ?').get(file);
-                    const maxIndexedLine = hw.maxLine;
-                    const project = path.basename(path.dirname(file));
+                    const project = path.relative(destDir, file).split(path.sep)[0];
                     const exchanges = await parseConversation(file, project, file);
-                    const newExchanges = maxIndexedLine > 0
-                        ? exchanges.filter(e => e.lineStart > maxIndexedLine)
-                        : exchanges;
-                    for (const exchange of newExchanges) {
-                        // Skip oversize single messages BEFORE embedding — a foreign
-                        // summarizer's pasted transcript is noise, and embedding it is the
-                        // expensive waste (#139).
-                        if (isOversizeExchange(exchange, maxMessageBytes)) {
-                            oversizeSkipped++;
-                            continue;
-                        }
-                        const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-                        const embedding = await generateExchangeEmbedding(exchange.userMessage, exchange.assistantMessage, toolNames);
-                        insertExchange(db, exchange, embedding, toolNames);
-                    }
+                    const counts = await indexFile(db, file, exchanges, append, generateExchangeEmbedding);
+                    oversizeSkipped += counts.skipped;
                     result.indexed++;
                 }
                 catch (error) {
@@ -327,70 +249,18 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
     // Generate summaries for files that need them
     if (!options.skipSummaries && filesToSummarize.length > 0) {
         const { parseConversation } = await import('./parser.js');
-        const { summarizeConversation, isAuthFailure } = await import('./summarizer.js');
-        const summaryLimit = options.summaryLimit ?? 10;
-        const toSummarize = filesToSummarize.slice(0, summaryLimit);
-        const remaining = filesToSummarize.length - toSummarize.length;
-        console.log(`Generating summaries for ${toSummarize.length} conversation(s)...`);
-        if (remaining > 0) {
-            console.log(`  (${remaining} more need summaries - will process on next sync)`);
-        }
-        // A global failure (expired Claude CLI OAuth, #138) is not per-file. After
-        // the first, skip the rest of this batch with
-        // error sentinels so we don't burn minutes re-billing doomed calls or spam the
-        // same message per file. The skipped files re-queue on the next sync.
-        let stopBatch = false;
-        let stopBatchMessage = '';
-        for (const { path: filePath, sessionId } of toSummarize) {
-            if (stopBatch) {
-                try {
-                    const summaryPath = filePath.replace('.jsonl', '-summary.txt');
-                    fs.writeFileSync(summaryPath, formatErrorSentinel(new Error(stopBatchMessage)), 'utf-8');
-                }
-                catch { }
-                result.errors.push({
-                    file: filePath,
-                    error: `Summary generation skipped: ${stopBatchMessage}`,
-                });
-                continue;
-            }
+        const batch = options.batch ?? new SummaryBatch(destDir);
+        for (const file of filesToSummarize.slice(0, options.summaryLimit ?? 10)) {
+            if (batch.stopped)
+                break;
             try {
-                const project = path.basename(path.dirname(filePath));
-                const exchanges = await parseConversation(filePath, project, filePath);
-                if (exchanges.length === 0) {
-                    // Skip empty conversations — write an empty -summary.txt sentinel so they aren't re-queued forever
-                    const summaryPath = filePath.replace('.jsonl', '-summary.txt');
-                    fs.writeFileSync(summaryPath, '', 'utf-8');
-                    continue;
-                }
-                console.log(`  Summarizing ${path.basename(filePath)} (${exchanges.length} exchanges)...`);
-                const summary = await summarizeConversation(exchanges, sessionId);
-                const summaryPath = filePath.replace('.jsonl', '-summary.txt');
-                fs.writeFileSync(summaryPath, summary, 'utf-8');
-                result.summarized++;
+                const project = path.relative(destDir, file).split(path.sep)[0];
+                const exchanges = await parseConversation(file, project, file);
+                if (await batch.write(file, exchanges))
+                    result.summarized++;
             }
             catch (error) {
-                // Write a structured error sentinel (#96): distinct from the empty
-                // zero-exchange sentinel so a stale failure can self-heal on the next
-                // sync run past the retry threshold. The marker also keeps the error
-                // text on disk for post-hoc diagnosis. Best-effort — if the sentinel
-                // write itself fails, fall through and surface the original error.
-                try {
-                    const summaryPath = filePath.replace('.jsonl', '-summary.txt');
-                    fs.writeFileSync(summaryPath, formatErrorSentinel(error), 'utf-8');
-                }
-                catch { }
-                result.errors.push({
-                    file: filePath,
-                    error: `Summary generation failed: ${error instanceof Error ? error.message : String(error)}`
-                });
-                // Stop the batch on a global failure (expired auth).
-                if (isAuthFailure(error)) {
-                    stopBatch = true;
-                    stopBatchMessage =
-                        'Claude CLI authentication failed — run `claude` and re-authenticate; summaries will retry on the next sync.';
-                    console.error(`  ${stopBatchMessage}`);
-                }
+                result.errors.push({ file, error: 'Summary generation failed: ' + String(error) });
             }
         }
     }

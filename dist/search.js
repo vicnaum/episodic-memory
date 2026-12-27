@@ -288,9 +288,8 @@ export async function formatResults(results) {
             output += ` - ${simPct}% match`;
         }
         output += '\n';
-        // Show summary only if it's concise (< 300 chars)
-        if (result.summary && result.summary.length < 300) {
-            output += `   ${result.summary}\n`;
+        if (result.summary) {
+            output += `   ${result.summary.length > 400 ? result.summary.slice(0, 399) + '…' : result.summary}\n`;
         }
         // Show snippet
         output += `   "${result.snippet}"\n`;

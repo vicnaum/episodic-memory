@@ -1,3 +1,4 @@
+import { SummaryBatch } from './summary-sentinel.js';
 import { buildSyncOptionsFromEnv, syncConversations } from './sync.js';
 import { getArchiveDir, getConversationSourceDirs, getIndexDir, } from './paths.js';
 import { shouldSkipReentrantSync } from './summarizer.js';
@@ -198,9 +199,10 @@ console.log('Syncing conversations...');
 console.log(`Sources: ${sourceDirs.join(', ')}`);
 console.log(`Destination: ${destDir}\n`);
 async function syncAll() {
+    const batch = new SummaryBatch(destDir);
     const totals = { copied: 0, skipped: 0, indexed: 0, summarized: 0, errors: [], sourcesWithSummaryWork: 0, totalNeedingSummaries: 0 };
     for (const sourceDir of sourceDirs) {
-        const result = await syncConversations(sourceDir, destDir, { ...syncOptions, summaryLimit });
+        const result = await syncConversations(sourceDir, destDir, { ...syncOptions, summaryLimit, batch });
         totals.copied += result.copied;
         totals.skipped += result.skipped;
         totals.indexed += result.indexed;

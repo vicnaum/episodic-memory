@@ -103,7 +103,8 @@ export async function repairIndex(issues) {
     const { initDatabase, insertExchange, deleteExchange } = await import('./db.js');
     const { parseConversation } = await import('./parser.js');
     const { initEmbeddings, generateExchangeEmbedding } = await import('./embeddings.js');
-    const { summarizeConversation } = await import('./summarizer.js');
+    const { SummaryBatch } = await import('./summary-sentinel.js');
+    const batch = new SummaryBatch(getArchiveDir());
     const db = initDatabase();
     await initEmbeddings();
     // Remove orphaned entries first
@@ -133,10 +134,7 @@ export async function repairIndex(issues) {
             }
             // Generate/update summary
             if (summarize) {
-                const summaryPath = conversationPath.replace('.jsonl', '-summary.txt');
-                const summary = await summarizeConversation(exchanges);
-                fs.writeFileSync(summaryPath, summary, 'utf-8');
-                console.log(`  Created summary: ${summary.split(/\s+/).length} words`);
+                await batch.write(conversationPath, exchanges).catch(error => console.error('Summary failed', error));
             }
             // Index exchanges
             for (const exchange of exchanges) {
