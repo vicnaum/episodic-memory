@@ -50,4 +50,18 @@ export declare function withQueryPrefix(query: string): string;
  * stay unmodified — that's the asymmetric pattern BGE models are trained for.
  */
 export declare function generateQueryEmbedding(query: string): Promise<number[]>;
+/**
+ * The start vector of an exchange: user question, assistant answer and tools
+ * used, cut at START_CHARS. This is the one vector per exchange stored in
+ * vec_exchanges. Use generateExchangeEmbeddings to cover the whole exchange.
+ */
 export declare function generateExchangeEmbedding(userMessage: string, assistantMessage: string, toolNames?: string[]): Promise<number[]>;
+/**
+ * All vectors of an exchange: the start vector first, then one vector per
+ * continuation piece (none for exchanges that fit in the start piece). With
+ * `startOnly` just the start vector itself, for a text whose pieces are stored.
+ * Pieces are embedded one at a time, like everything else here: the q8 model
+ * quantizes activations per input tensor, so batching would make a vector
+ * depend on its batch neighbours.
+ */
+export declare function generateExchangeEmbeddings(userMessage: string, assistantMessage: string, toolNames?: string[], startOnly?: boolean): Promise<number[] | number[][]>;

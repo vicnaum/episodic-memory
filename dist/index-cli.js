@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { verifyIndex, repairIndex } from './verify.js';
 import { indexSession, indexUnprocessed, indexConversations } from './indexer.js';
-import { getDbPath, getArchiveDir, statIfExists } from './paths.js';
+import { initDatabase } from './db.js';
+import { getDbPath, getArchiveDir, getIndexDir, statIfExists } from './paths.js';
+import { generateEmbedding, initEmbeddings } from './embeddings.js';
+import { countStale, getMigrationLockPath, runMigrationBatch, upgradeSearchIndex } from './embedding-migration.js';
 import fs from 'fs';
 import path from 'path';
 import { getSyncLockPath } from './logging.js';
@@ -14,19 +17,30 @@ if (process.argv.slice(2).some(arg => arg === '--help' || arg === '-h')) {
 }
 // Serialize the whole CLI with `sync-cli`: every command can initialize or
 // migrate the database, and rebuild also deletes the database and summaries.
-const syncLockPath = getSyncLockPath();
+// upgrade-search runs for hours next to the syncs, so it has only the migration lock; compact and
+// rebuild replace whole tables or the file and need both.
+const migrationLockPath = getMigrationLockPath(getIndexDir());
+const syncLockPath = command === 'upgrade-search' ? migrationLockPath + '.command' : getSyncLockPath();
 const syncLock = acquireFileLock(syncLockPath);
 if (!syncLock) {
     const holder = readLockHolder(syncLockPath);
     const holderLabel = holder !== null ? `pid ${holder}` : 'another process';
     // stderr keeps this out of stdout consumers; status 0 so hooks don't fail.
-    console.error(`episodic-memory: sync already running (${holderLabel}); skipping`);
+    console.error(`episodic-memory: ${command === 'upgrade-search' ? command : 'sync'} already running (${holderLabel}); skipping`);
     process.exit(0);
+}
+const migrationLock = command === 'compact' || command === 'rebuild' ? acquireFileLock(migrationLockPath) : undefined;
+if (migrationLock === null) {
+    releaseFileLock(syncLock);
+    console.error('episodic-memory: the search index is being updated; try again when that has ended');
+    process.exit(1);
 }
 const releaseSyncLockOnce = () => {
     if (releaseSyncLockOnce.done)
         return;
     releaseSyncLockOnce.done = true;
+    if (migrationLock)
+        releaseFileLock(migrationLock);
     releaseFileLock(syncLock);
 };
 process.on('exit', releaseSyncLockOnce);
@@ -50,6 +64,31 @@ function getNoSummaries() {
 const concurrency = getConcurrency();
 const noSummaries = getNoSummaries();
 const pause = () => breathe(syncLock);
+/** Switch the piece and keyword index on for an existing database and fill it. Stopped, it goes on next time. */
+async function upgradeSearch() {
+    const db = initDatabase();
+    try {
+        console.log('Adding every text to the keyword index...');
+        let switchedOn = await upgradeSearchIndex(db, getIndexDir(), pause);
+        let left = countStale(db);
+        if (switchedOn && left)
+            await initEmbeddings();
+        while (left || !switchedOn) {
+            const done = switchedOn ? await runMigrationBatch(db, getIndexDir(), 2000, generateEmbedding, pause) : null;
+            if (done === null)
+                await new Promise(resolve => setTimeout(resolve, 5000)); // a sync is at it
+            if (!switchedOn)
+                switchedOn = await upgradeSearchIndex(db, getIndexDir(), pause);
+            left = countStale(db);
+            if (switchedOn && done !== null)
+                console.log(`${new Date().toLocaleTimeString()}: ${left} exchanges left`);
+        }
+        console.log('The search index is complete.');
+    }
+    finally {
+        db.close();
+    }
+}
 async function main() {
     try {
         switch (command) {
@@ -67,6 +106,9 @@ async function main() {
             case 'compact':
                 const { compactDatabase } = await import('./compact.js');
                 compactDatabase();
+                break;
+            case 'upgrade-search':
+                await upgradeSearch();
                 break;
             case 'verify':
                 console.log('Verifying conversation index...');

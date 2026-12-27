@@ -238,7 +238,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
         }
         if (embeddings) {
             const { initDatabase } = await import('./db.js');
-            const { generateExchangeEmbedding } = embeddings;
+            const { generateExchangeEmbeddings } = embeddings;
             const db = initDatabase();
             const maxMessageBytes = getMaxMessageBytes();
             let oversizeSkipped = 0;
@@ -248,7 +248,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                 try {
                     const project = path.relative(destDir, file).split(path.sep)[0];
                     const exchanges = await parseConversation(file, project, file);
-                    const counts = await indexFile(db, file, exchanges, append, generateExchangeEmbedding, pause);
+                    const counts = await indexFile(db, file, exchanges, append, generateExchangeEmbeddings, pause);
                     oversizeSkipped += counts.skipped;
                     result.indexed++;
                 }

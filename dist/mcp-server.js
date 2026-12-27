@@ -24803,6 +24803,57 @@ import * as lockfile from "proper-lockfile";
 var DEFAULT_STALE_MS = 10 * 60 * 1e3;
 var MAX_HOLD_MS = 4 * 60 * 60 * 1e3;
 
+// src/pieces.ts
+var START_CHARS = 2e3;
+
+// src/search-index.ts
+var PIECE_VECTOR_TABLE = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_text_pieces USING vec0(
+  embedding FLOAT[384]
+)`;
+function hasTable(db, name) {
+  return db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name) !== void 0;
+}
+function searchIndexOn(db) {
+  return hasTable(db, "search_state");
+}
+function keywordsComplete(db) {
+  return searchIndexOn(db) && db.prepare(`SELECT 1 FROM search_state WHERE name = 'keywords'`).get() !== void 0;
+}
+function markKeywordsComplete(db) {
+  db.prepare(`INSERT OR IGNORE INTO search_state (name) VALUES ('keywords')`).run();
+}
+function createSearchTables(db) {
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS search_texts (
+        key INTEGER PRIMARY KEY,
+        text_hash TEXT NOT NULL UNIQUE
+      );
+      CREATE TABLE IF NOT EXISTS text_pieces (
+        piece_id INTEGER PRIMARY KEY,
+        text_key INTEGER NOT NULL,
+        piece_index INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_text_pieces_text ON text_pieces(text_key);
+      ${PIECE_VECTOR_TABLE};
+      CREATE VIRTUAL TABLE IF NOT EXISTS texts_fts USING fts5(
+        body,
+        content = '',
+        contentless_delete = 1,
+        tokenize = 'porter unicode61'
+      );
+      CREATE TABLE IF NOT EXISTS search_state (name TEXT PRIMARY KEY);
+      -- Without it, every look for stale rows reads the whole table.
+      CREATE INDEX IF NOT EXISTS idx_embedding_version ON exchanges(embedding_version);
+    `);
+  }).immediate();
+}
+function ftsQuery(query, maxTerms = 32) {
+  const words = (query.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((w2) => w2.length > 1);
+  const unique = [...new Set(words)].slice(0, maxTerms);
+  return unique.length > 0 ? unique.map((w2) => `"${w2}"`).join(" OR ") : null;
+}
+
 // src/db.ts
 function textHash(user, assistant) {
   return createHash("md5").update(user.trim()).update("\0").update(assistant.trim()).digest("hex");
@@ -24972,6 +25023,10 @@ function initDatabase() {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tool_exchange ON tool_calls(exchange_id)
   `);
+  if (!searchIndexOn(db) && !db.prepare("SELECT 1 FROM exchanges LIMIT 1").get()) {
+    createSearchTables(db);
+    markKeywordsComplete(db);
+  }
   return db;
 }
 
@@ -25031,7 +25086,7 @@ async function generateEmbedding(text) {
   if (!embeddingPipeline) {
     await initEmbeddings();
   }
-  const truncated = text.substring(0, 2e3);
+  const truncated = text.substring(0, START_CHARS);
   const output = await embeddingPipeline(truncated, {
     pooling: "mean",
     normalize: true
@@ -25193,64 +25248,123 @@ function newest(members) {
   };
   return [...members].map((row) => ({ row, age: age(row) })).sort((a, b2) => a.row.is_sidechain - b2.row.is_sidechain || (a.row.timestamp === b2.row.timestamp ? 0 : a.row.timestamp < b2.row.timestamp ? 1 : -1) || b2.age - a.age)[0].row;
 }
+var score = (row) => row.distance + row.is_sidechain * SIDECHAIN_DISTANCE_PENALTY;
+var VECTORS = {
+  start: {
+    table: "vec_exchanges",
+    from: "vec_exchanges AS vec CROSS JOIN exchanges AS e ON e.id = vec.id",
+    fromExchange: "exchanges AS e CROSS JOIN vec_exchanges AS vec ON vec.id = e.id"
+  },
+  piece: {
+    table: "vec_text_pieces",
+    from: `vec_text_pieces AS vec CROSS JOIN text_pieces AS p ON p.piece_id = vec.rowid
+      CROSS JOIN search_texts AS t ON t.key = p.text_key CROSS JOIN exchanges AS e ON e.text_hash = t.text_hash`,
+    fromExchange: `exchanges AS e CROSS JOIN search_texts AS t ON t.text_hash = e.text_hash
+      CROSS JOIN text_pieces AS p ON p.text_key = t.key CROSS JOIN vec_text_pieces AS vec ON vec.rowid = p.piece_id`
+  }
+};
+function nearest(db, source, vector, limit, filter, few) {
+  const exact = (from) => collect(db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, vec_distance_L2(vec.embedding, ?) AS distance
+    FROM ${from}
+    WHERE 1 ${filter.sql}
+    ORDER BY (distance + e.is_sidechain * ?) ASC
+  `).iterate(vector, ...filter.params, SIDECHAIN_DISTANCE_PENALTY), limit);
+  if (few) return exact(source.fromExchange);
+  const stmt = db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, vec.distance
+    FROM ${source.from}
+    WHERE vec.embedding MATCH ?
+      AND k = ?
+      ${filter.sql}
+    ORDER BY (vec.distance + e.is_sidechain * ?) ASC
+  `);
+  const { total } = db.prepare(`SELECT count(*) AS total FROM ${source.table}_rowids`).get();
+  for (let k2 = Math.min(Math.max(limit * 5, 50), MAX_K); ; k2 = Math.min(k2 * 4, MAX_K)) {
+    const groups = /* @__PURE__ */ new Map();
+    for (const row of stmt.all(vector, k2, ...filter.params, SIDECHAIN_DISTANCE_PENALTY)) addTo(groups, row);
+    if (groups.size >= limit || k2 >= total) return [...groups.values()].slice(0, limit);
+    if (k2 === MAX_K) return exact(source.from);
+  }
+}
+function join(a, b2) {
+  if (!a) return b2;
+  const [best, other] = score(a.best) <= score(b2.best) ? [a, b2] : [b2, a];
+  return { best: best.best, members: new Map([...other.members, ...best.members]) };
+}
+function byMeaning(db, vector, limit, filter) {
+  const few = filter.params.length > 0 && db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM exchanges AS e
+    WHERE 1 ${filter.sql} LIMIT ${FEW + 1})`).get(...filter.params).n <= FEW;
+  const groups = /* @__PURE__ */ new Map();
+  for (const source of searchIndexOn(db) ? [VECTORS.start, VECTORS.piece] : [VECTORS.start]) {
+    for (const group of nearest(db, source, vector, limit, filter, few)) {
+      groups.set(group.best.hash, join(groups.get(group.best.hash), group));
+    }
+  }
+  return [...groups.values()].sort((a, b2) => score(a.best) - score(b2.best)).slice(0, limit);
+}
+function byKeywords(db, query, limit, filter) {
+  const match = ftsQuery(query);
+  if (!match) return [];
+  return collect(db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, NULL AS distance
+    FROM texts_fts
+    CROSS JOIN search_texts AS t ON t.key = texts_fts.rowid
+    CROSS JOIN exchanges AS e ON e.text_hash = t.text_hash
+    WHERE texts_fts MATCH ?
+      ${filter.sql}
+    ORDER BY e.is_sidechain ASC, bm25(texts_fts)
+  `).iterate(match, ...filter.params), limit);
+}
+function byExactText(db, query, limit, filter) {
+  const { sql, params } = buildTextMatchClause(query);
+  return collect(db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, NULL AS distance
+    FROM exchanges AS e
+    WHERE ${sql}
+      ${filter.sql}
+    ORDER BY e.is_sidechain ASC, e.timestamp DESC
+  `).iterate(...params, ...filter.params), limit);
+}
+var RRF_K = 60;
+var KEYWORD_WEIGHT = 0.5;
+function fuseRankings(rankings, weights = rankings.map(() => 1)) {
+  const scores = /* @__PURE__ */ new Map();
+  rankings.forEach((ranking, j2) => {
+    ranking.forEach((id, i) => scores.set(id, (scores.get(id) ?? 0) + weights[j2] / (RRF_K + i + 1)));
+  });
+  return [...scores.entries()].sort((a, b2) => b2[1] - a[1]).map(([id]) => id);
+}
 async function searchConversations(query, options = {}, everyCopy = false) {
   const { limit = 10, mode = "both", after, before } = options;
-  const includeSidechains = options.include_sidechains !== false;
-  const sidechainClause = includeSidechains ? "" : "AND e.is_sidechain = 0";
+  const sidechainClause = options.include_sidechains !== false ? "" : "AND e.is_sidechain = 0";
   if (after) validateISODate(after, "--after");
   if (before) validateISODate(before, "--before");
   const db = initDatabase();
   const { sql: filterClause, params: filterParams } = buildSearchFilters(options);
+  const filter = { sql: `${sidechainClause} ${filterClause}`, params: filterParams };
   const results = [];
   try {
     let found = [];
     if (mode === "vector" || mode === "both") {
       await initEmbeddings();
       const vector = Buffer.from(new Float32Array(await generateQueryEmbedding(query)).buffer);
-      const stmt = db.prepare(`
-        SELECT ${CANDIDATE_COLUMNS}, vec.distance
-        FROM vec_exchanges AS vec
-        JOIN exchanges AS e ON vec.id = e.id
-        WHERE vec.embedding MATCH ?
-          AND k = ?
-          ${sidechainClause}
-          ${filterClause}
-        ORDER BY (vec.distance + e.is_sidechain * ?) ASC
-      `);
-      const { total } = db.prepare("SELECT count(*) AS total FROM vec_exchanges_rowids").get();
-      const exact = (from) => collect(db.prepare(`
-        SELECT ${CANDIDATE_COLUMNS}, vec_distance_L2(vec.embedding, ?) AS distance
-        FROM ${from} ON e.id = vec.id
-        WHERE 1 ${sidechainClause} ${filterClause}
-        ORDER BY (distance + e.is_sidechain * ?) ASC
-      `).iterate(vector, ...filterParams, SIDECHAIN_DISTANCE_PENALTY), limit);
-      const few = filterClause !== "" && db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM exchanges AS e
-        WHERE 1 ${sidechainClause} ${filterClause} LIMIT ${FEW + 1})`).get(...filterParams).n <= FEW;
-      if (few) found = exact("exchanges AS e CROSS JOIN vec_exchanges AS vec");
-      else for (let k2 = Math.min(Math.max(limit * 5, 50), MAX_K); ; k2 = Math.min(k2 * 4, MAX_K)) {
-        const groups = /* @__PURE__ */ new Map();
-        for (const row of stmt.all(vector, k2, ...filterParams, SIDECHAIN_DISTANCE_PENALTY)) {
-          addTo(groups, row);
+      if (mode === "both" && keywordsComplete(db)) {
+        const depth = Math.max(limit * 5, 50);
+        const lists = [byMeaning(db, vector, depth, filter), byKeywords(db, query, depth, filter)];
+        const all = /* @__PURE__ */ new Map();
+        for (const group of [...lists[1], ...lists[0]]) {
+          const other = all.get(group.best.hash);
+          all.set(group.best.hash, other ? { best: group.best, members: new Map([...other.members, ...group.members]) } : group);
         }
-        found = [...groups.values()].slice(0, limit);
-        if (groups.size >= limit || k2 >= total) break;
-        if (k2 < MAX_K) continue;
-        found = exact("vec_exchanges AS vec CROSS JOIN exchanges AS e");
-        break;
+        found = fuseRankings(lists.map((list) => list.map((group) => group.best.hash)), [1, KEYWORD_WEIGHT]).slice(0, limit).map((hash2) => all.get(hash2));
+      } else {
+        found = byMeaning(db, vector, limit, filter);
       }
     }
-    if (mode === "text" || mode === "both") {
-      const { sql: textMatchSql, params: textMatchParams } = buildTextMatchClause(query);
-      const rows = db.prepare(`
-        SELECT ${CANDIDATE_COLUMNS}, 0 AS distance
-        FROM exchanges AS e
-        WHERE ${textMatchSql}
-          ${sidechainClause}
-          ${filterClause}
-        ORDER BY e.is_sidechain ASC, e.timestamp DESC
-      `).iterate(...textMatchParams, ...filterParams);
+    if (mode === "text" || mode === "both" && !keywordsComplete(db)) {
       const seen = new Set(found.map((group) => group.best.hash));
-      found.push(...collect(rows, limit).filter((group) => !seen.has(group.best.hash)));
+      found.push(...byExactText(db, query, limit, filter).filter((group) => !seen.has(group.best.hash)));
     }
     const copies = db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
       WHERE e.text_hash = ? ${sidechainClause} ${filterClause}`);
@@ -25289,7 +25403,8 @@ async function searchConversations(query, options = {}, everyCopy = false) {
     const snippet = snippetText + (exchange.userMessage.length > 200 ? "..." : "");
     return {
       exchange,
-      similarity: mode === "text" ? void 0 : l2DistanceToCosineSimilarity(row.distance),
+      // Found only by its words: no percentage rather than a made-up one.
+      similarity: row.distance == null ? void 0 : l2DistanceToCosineSimilarity(row.distance),
       snippet,
       copies: row.copies,
       summary
@@ -25340,7 +25455,7 @@ async function formatResults(results) {
     }
     output += "\n";
     if (result.summary) {
-      output += `   ${result.summary.length > 400 ? result.summary.slice(0, 399) + "\u2026" : result.summary}
+      output += `   ${result.summary.length > 1500 ? result.summary.slice(0, 1499) + "\u2026" : result.summary}
 `;
     }
     output += `   "${result.snippet}"
@@ -27296,7 +27411,7 @@ var SearchInputSchema = external_exports.object({
     "Search query - string for single concept, array of strings for multi-concept AND search"
   ),
   mode: SearchModeEnum.default("both").describe(
-    'Search mode: "vector" for semantic similarity, "text" for exact matching, "both" for combined (default: "both"). Only used for single-concept searches.'
+    'Search mode: "vector" for semantic similarity, "text" for exact matching (every word must appear), "both" to merge semantic and keyword (BM25) rankings (default: "both"). Only used for single-concept searches.'
   ),
   limit: external_exports.number().int().min(1).max(50).default(10).describe("Maximum number of results to return (default: 10)"),
   after: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format").optional().describe("Only return conversations after this date (YYYY-MM-DD format)"),

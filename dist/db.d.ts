@@ -17,7 +17,15 @@ export declare function migrateSchema(db: Database.Database): void;
  */
 export declare function migrateToolCallsCascade(db: Database.Database): void;
 export declare function initDatabase(): Database.Database;
-export declare function insertExchange(db: Database.Database, exchange: ConversationExchange, embedding: number[], toolNames?: string[]): void;
+/**
+ * Store an exchange with its search index entries.
+ *
+ * `embeddings` is what generateExchangeEmbeddings returns: the start vector and one vector per
+ * continuation piece, or only the start vector. The latter is complete when the text is short or already
+ * has its pieces (from a copy of this exchange); otherwise the exchange is stamped
+ * START_ONLY_EMBEDDING_VERSION and the embedding migration adds the pieces later.
+ */
+export declare function insertExchange(db: Database.Database, exchange: ConversationExchange, embeddings: number[] | number[][], toolNames?: string[]): void;
 export declare function getAllExchanges(db: Database.Database): Array<{
     id: string;
     archivePath: string;

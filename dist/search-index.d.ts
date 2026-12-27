@@ -1,41 +1,43 @@
 /**
  * The search index next to the exchanges table:
  *
- *   vec_exchanges          one start vector per exchange (first START_CHARS chars)
- *   exchange_pieces        maps continuation pieces to their exchange
- *   vec_pieces             one vector per continuation piece (src/pieces.ts)
- *   exchange_search_keys   a stable integer key per exchange, for the keyword index
- *   exchanges_fts          FTS5 keyword index over the full user + assistant text
+ *   vec_exchanges     one start vector per exchange (first START_CHARS chars)
+ *   search_texts      one row per different text (exchanges.text_hash)
+ *   text_pieces       maps continuation pieces to their text
+ *   vec_text_pieces   one vector per continuation piece (src/pieces.ts)
+ *   texts_fts         FTS5 keyword index over the full user + assistant text
+ *
+ * Forked, resumed and copied sessions repeat the same exchanges, so pieces and
+ * keywords belong to the text and not to the exchange: they are computed and
+ * stored once, and a search finds every exchange with that text through its hash.
+ *
+ * An older database does not have these tables. Opening it changes nothing; only
+ * `index --upgrade-search` creates and fills them (src/embedding-migration.ts).
+ * Until then search and sync work as before. A new database has them from the start.
  *
  * The keyword index is contentless (content=''), so it stores only the index,
- * not a second copy of the text, and contentless_delete=1 lets rows be deleted
- * by key. It is keyed by exchange_search_keys and not by the exchanges rowid:
- * that rowid changes on every INSERT OR REPLACE and may change on VACUUM.
+ * not a second copy of the text, and contentless_delete=1 lets rows be deleted by key.
  *
  * sqlite-vec and FTS5 want integer rowids; better-sqlite3 binds plain JS
  * numbers as REAL, so every rowid below is passed as a BigInt.
  */
 import Database from 'better-sqlite3';
-/** Create the index tables if they are missing. Safe to call on every open. */
-export declare function ensureSearchTables(db: Database.Database): void;
-/** Remove an exchange's continuation pieces and their vectors. */
-export declare function deleteContinuationPieces(db: Database.Database, exchangeId: string): void;
-/** Replace an exchange's continuation pieces with these vectors, in piece order. */
-export declare function replaceContinuationPieces(db: Database.Database, exchangeId: string, vectors: number[][]): void;
-/** The text an exchange is keyword-indexed as. */
-export declare function keywordText(userMessage: string, assistantMessage: string): string;
-/** Index (or re-index) an exchange's text for keyword search. */
-export declare function replaceKeywordEntry(db: Database.Database, exchangeId: string, text: string): void;
-/** Remove an exchange from the keyword index. */
-export declare function deleteKeywordEntry(db: Database.Database, exchangeId: string): void;
-/** Remove every index entry of an exchange: start vector, pieces, keyword entry. */
-export declare function deleteSearchEntries(db: Database.Database, exchangeId: string): void;
-/**
- * Add every exchange that is missing from the keyword index, in transactions
- * of `chunk` rows. Needs no model, so it covers a whole existing database in
- * seconds on the first run after an upgrade. Returns the number added.
- */
-export declare function backfillKeywordIndex(db: Database.Database, chunk?: number): number;
+export declare const PIECE_VECTOR_TABLE = "CREATE VIRTUAL TABLE IF NOT EXISTS vec_text_pieces USING vec0(\n  embedding FLOAT[384]\n)";
+/** True once the piece and keyword tables exist, so that new exchanges are added to them. */
+export declare function searchIndexOn(db: Database.Database): boolean;
+/** True once every text is in the keyword index. Before that a keyword search would miss older texts. */
+export declare function keywordsComplete(db: Database.Database): boolean;
+export declare function markKeywordsComplete(db: Database.Database): void;
+/** Create the index tables. Safe to repeat. */
+export declare function createSearchTables(db: Database.Database): void;
+export declare function vectorBlob(vector: number[]): Buffer;
+export declare function hasPieces(db: Database.Database, hash: string): boolean;
+/** Add a text to the keyword index, unless it is there. */
+export declare function addText(db: Database.Database, hash: string, userMessage: string, assistantMessage: string): bigint;
+/** Store the continuation pieces of a text, in piece order, unless it has them. */
+export declare function addPieces(db: Database.Database, key: bigint, vectors: Array<number[] | Buffer>): void;
+/** Remove a text's pieces and keywords, unless an exchange still has this text. */
+export declare function dropUnusedText(db: Database.Database, hash: string | null | undefined): void;
 /**
  * Turn free text into a safe FTS5 query: its words, each quoted, joined by OR.
  * Quoting keeps FTS5 syntax in user input (AND, NOT, NEAR, quotes, *, ^, -,
