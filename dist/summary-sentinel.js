@@ -33,13 +33,18 @@ function stateFor(file) {
 function version(stat) {
     return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
 }
+/** Size and modification time decide. Compressing or cloning a file gives it a new inode, not a new content. */
+function sameContent(a, b) {
+    const [[, sizeA, timeA], [, sizeB, timeB]] = [a, b].map(v => v.split('/').map(Number));
+    return sizeA === sizeB && Math.abs(timeA - timeB) < 1;
+}
 export function shouldQueueForSummary(file) {
     const stat = fs.statSync(file.replace(/-summary\.txt$/, '.jsonl'));
     if (Date.now() - stat.mtimeMs < quiet)
         return false;
     const state = stateFor(file);
     if (state) {
-        if (state.version !== version(stat))
+        if (!sameContent(state.version, version(stat)))
             return true;
         if (state.empty || state.attempts >= 3 || (state.date === day() && state.attempts > 0))
             return false;
@@ -111,7 +116,7 @@ export class SummaryBatch {
                     if (stopsSummaryBatch(error))
                         this.stopped = true;
                     else {
-                        state.attempts = (prior?.version === current ? prior.attempts : 0) + 1;
+                        state.attempts = (prior && sameContent(prior.version, current) ? prior.attempts : 0) + 1;
                         save();
                         if (!hasRealSummary(file))
                             publish(file, formatErrorSentinel(error));

@@ -102,17 +102,29 @@ async function addAllKeywords(db, pause) {
     }
     markKeywordsComplete(db);
 }
-/** Store the hash of every exchange that has none yet; pieces and keywords are found through it. */
+/**
+ * Exchanges without a hash were stored by an older version, which knows nothing of the tables here: give them
+ * the hash and their keywords. It may have called a long one complete although its pieces are missing, for
+ * example when its tables were taken over in that moment. That one becomes stale, and gets them.
+ */
 async function addHashes(db, pause) {
-    const pick = db.prepare('SELECT id, user_message, assistant_message FROM exchanges WHERE text_hash IS NULL LIMIT 500');
-    const store = db.prepare('UPDATE exchanges SET text_hash = ? WHERE id = ? AND text_hash IS NULL');
+    const pick = db.prepare(`SELECT id, user_message, assistant_message, embedding_version FROM exchanges
+    WHERE text_hash IS NULL LIMIT 40`);
+    const store = db.prepare('UPDATE exchanges SET text_hash = ?, embedding_version = ? WHERE id = ? AND text_hash IS NULL');
     for (;;) {
         const rows = pick.all();
         if (rows.length === 0)
             return;
         db.transaction(() => {
-            for (const row of rows)
-                store.run(textHash(row.user_message, row.assistant_message), row.id);
+            const old = hasPiecesPerExchange(db)
+                ? db.prepare('SELECT 1 FROM exchange_pieces WHERE exchange_id = ? LIMIT 1') : undefined;
+            for (const { id, user_message: user, assistant_message: assistant, embedding_version: v } of rows) {
+                const hash = textHash(user, assistant);
+                // Far below the limit, because the names of the tools count too.
+                const complete = user.length + assistant.length < 1000 || hasPieces(db, hash) || old?.get(id) !== undefined;
+                store.run(hash, complete ? v : Math.min(v, START_ONLY_EMBEDDING_VERSION), id);
+                addText(db, hash, user, assistant);
+            }
         }).immediate();
         await pause();
     }

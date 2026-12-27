@@ -3,7 +3,7 @@ import { buildSyncOptionsFromEnv, syncConversations } from './sync.js';
 import { getArchiveDir, getConversationSourceDirs, getIndexDir, } from './paths.js';
 import { shouldSkipReentrantSync } from './summarizer.js';
 import { initDatabase } from './db.js';
-import { generateEmbedding, initEmbeddings } from './embeddings.js';
+import { generateEmbedding } from './embeddings.js';
 import { countStale, hasPiecesPerExchange, runMigrationBatch, upgradeSearchIndex } from './embedding-migration.js';
 import { keywordsComplete, searchIndexOn } from './search-index.js';
 import { exportOpencodeSessions } from './opencode-sync.js';
@@ -253,7 +253,6 @@ async function runEmbeddingMigrationPhase(pause) {
         if (stale === 0)
             return;
         console.error(`\nepisodic-memory: ${stale} exchange(s) need newer search vectors - updating some of them now`);
-        await initEmbeddings();
         const done = await runMigrationBatch(db, getIndexDir(), MIGRATION_BATCH_SIZE, generateEmbedding, pause);
         console.error(done === null ? 'episodic-memory: another process is updating them'
             : `episodic-memory: updated ${done}, ${countStale(db)} left for the next sync`);

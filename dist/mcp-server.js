@@ -25337,6 +25337,11 @@ function byExactText(db, query, limit, filter) {
 }
 var RRF_K = 60;
 var KEYWORD_WEIGHT = 0.5;
+function isIdentifier(query) {
+  const word = query.trim();
+  return !/\s/.test(word) && /\p{L}|\p{N}/u.test(word) && (/\p{N}/u.test(word) || /[\p{L}\p{N}][_./:\\#@-]+[\p{L}\p{N}]/u.test(word) || /\p{Ll}\p{Lu}/u.test(word));
+}
+var IDENTIFIER_WEIGHT = 2;
 function fuseRankings(rankings, weights = rankings.map(() => 1)) {
   const scores = /* @__PURE__ */ new Map();
   rankings.forEach((ranking, j2) => {
@@ -25366,7 +25371,10 @@ async function searchConversations(query, options = {}, everyCopy = false) {
           const other = all.get(group.best.hash);
           all.set(group.best.hash, other ? { best: group.best, members: new Map([...other.members, ...group.members]) } : group);
         }
-        found = fuseRankings(lists.map((list) => list.map((group) => group.best.hash)), [1, KEYWORD_WEIGHT]).slice(0, limit).map((hash2) => all.get(hash2));
+        found = fuseRankings(
+          lists.map((list) => list.map((group) => group.best.hash)),
+          [1, isIdentifier(query) ? IDENTIFIER_WEIGHT : KEYWORD_WEIGHT]
+        ).slice(0, limit).map((hash2) => all.get(hash2));
       } else {
         found = byMeaning(db, vector, limit, filter);
       }
@@ -27406,7 +27414,7 @@ function formatCursorConversationAsMarkdown(lines) {
 }
 
 // src/version.ts
-var VERSION = "1.6.1-local.5";
+var VERSION = "1.6.1-local.6";
 
 // src/mcp-server.ts
 import fs4 from "fs";

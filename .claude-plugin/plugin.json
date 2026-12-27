@@ -1,6 +1,6 @@
 {
   "name": "episodic-memory",
-  "version": "1.6.1-local.5",
+  "version": "1.6.1-local.6",
   "description": "Semantic search for Claude Code conversations. Remember past discussions, decisions, and patterns.",
   "author": {
     "name": "Jesse Vincent",

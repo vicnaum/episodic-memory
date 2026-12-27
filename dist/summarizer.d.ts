@@ -96,6 +96,11 @@ export type SummarizerQueryFn = (args: {
  * sentinels record the real cause (#147).
  */
 export declare function runSummarizerQuery(queryFn: SummarizerQueryFn, prompt: string, options: Record<string, unknown>, timeoutMs: number): Promise<string>;
+/**
+ * What the summary is made from: the first message, the later ones from the newest back, the last answer.
+ * The user's messages are kept whole when they fit. Otherwise the short ones stay whole, and all longer
+ * ones get the same limit, as high as the space allows.
+ */
 export declare function formatConversationText(exchanges: ConversationExchange[]): string;
 export declare function localSummary(exchanges: ConversationExchange[]): string | undefined;
 /**

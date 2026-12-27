@@ -5,27 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.1-local.5] - 2026-12-27
+## [1.6.1-local.6] - 2026-12-27
 
-### Changed
-- Search shows each text once, at its newest place, with "also in N copies" (forks, resumed and copied sessions), and still fills the requested number.
-- Tool inputs and results are no longer stored in the database, only name, order, error flag and time. The archived transcripts keep them.
-
-### Added
-- `episodic-memory index --compact`: one-time clean-up of an older database. Removes stored tool inputs and results, groups copies, packs the vectors (search reads every vector block, even nearly empty ones) and gives the space back.
-
-## [1.6.1-local.4] - 2026-12-27
-
-### Fixed
-- Summaries never resume a session: one call on a capped excerpt, only for conversations quiet for 6 hours, at most 3 tries per version of a file.
-- `index-all` skips conversations that did not change.
-- A transcript that got shorter or different no longer replaces its archived version: the old one is kept.
-- Search shows long summaries cut to about 400 characters instead of hiding them.
-
-### Changed
-- Default summary model is `claude-haiku-5-5`.
-
-## [Unreleased]
+Merges the two lines of this fork: whole exchanges by meaning and keywords, and each text once.
 
 ### Changed
 
@@ -54,6 +36,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   syncs and searches go on meanwhile. A database that already has pieces from the
   first version of this change is converted by the next sync, without new embedding.
 - Search shows summaries of up to 1,500 characters (was 400).
+- In the default mode, a query of one word that looks like a name from code (a
+  commit id, a file name, camelCase) counts keywords double instead of half.
+- The excerpt a summary is made from keeps the user's messages whole when they
+  fit, instead of cutting each at 500 characters. Otherwise all long ones share
+  the same limit and lose their middle. Existing summaries are not made again.
+
+### Fixed
+
+- A transcript that was only compressed or cloned no longer counts as changed,
+  so its summary is not made again.
+
+## [1.6.1-local.5] - 2026-12-27
+
+### Changed
+- Search shows each text once, at its newest place, with "also in N copies" (forks, resumed and copied sessions), and still fills the requested number.
+- Tool inputs and results are no longer stored in the database, only name, order, error flag and time. The archived transcripts keep them.
+
+### Added
+- `episodic-memory index --compact`: one-time clean-up of an older database. Removes stored tool inputs and results, groups copies, packs the vectors (search reads every vector block, even nearly empty ones) and gives the space back.
+
+## [1.6.1-local.4] - 2026-12-27
+
+### Fixed
+- Summaries never resume a session: one call on a capped excerpt, only for conversations quiet for 6 hours, at most 3 tries per version of a file.
+- `index-all` skips conversations that did not change.
+- A transcript that got shorter or different no longer replaces its archived version: the old one is kept.
+- Search shows long summaries cut to about 400 characters instead of hiding them.
+
+### Changed
+- Default summary model is `claude-haiku-5-5`.
+
+## [Unreleased]
 
 ### Fixed
 

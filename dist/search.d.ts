@@ -40,6 +40,11 @@ export declare function buildTextMatchClause(query: string): {
  */
 export declare function l2DistanceToCosineSimilarity(distance: number): number;
 /**
+ * One single word that looks like a name from code: a commit id, a file name, camelCase. It has little meaning
+ * to compare, and at half weight a text found only by it would rank behind the fifty nearest by meaning.
+ */
+export declare function isIdentifier(query: string): boolean;
+/**
  * Merge rankings by reciprocal rank fusion: an item scores the sum of
  * weight / (RRF_K + rank) over the lists it appears in. It needs no common
  * score scale, so a vector distance and a BM25 score can be combined.

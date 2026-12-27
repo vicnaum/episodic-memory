@@ -309,6 +309,16 @@ const RRF_K = 60;
  */
 const KEYWORD_WEIGHT = 0.5;
 /**
+ * One single word that looks like a name from code: a commit id, a file name, camelCase. It has little meaning
+ * to compare, and at half weight a text found only by it would rank behind the fifty nearest by meaning.
+ */
+export function isIdentifier(query) {
+    const word = query.trim();
+    return !/\s/.test(word) && /\p{L}|\p{N}/u.test(word) &&
+        (/\p{N}/u.test(word) || /[\p{L}\p{N}][_./:\\#@-]+[\p{L}\p{N}]/u.test(word) || /\p{Ll}\p{Lu}/u.test(word));
+}
+const IDENTIFIER_WEIGHT = 2;
+/**
  * Merge rankings by reciprocal rank fusion: an item scores the sum of
  * weight / (RRF_K + rank) over the lists it appears in. It needs no common
  * score scale, so a vector distance and a BM25 score can be combined.
@@ -349,7 +359,7 @@ export async function searchConversations(query, options = {}, everyCopy = false
                     all.set(group.best.hash, other
                         ? { best: group.best, members: new Map([...other.members, ...group.members]) } : group);
                 }
-                found = fuseRankings(lists.map(list => list.map(group => group.best.hash)), [1, KEYWORD_WEIGHT])
+                found = fuseRankings(lists.map(list => list.map(group => group.best.hash)), [1, isIdentifier(query) ? IDENTIFIER_WEIGHT : KEYWORD_WEIGHT])
                     .slice(0, limit).map(hash => all.get(hash));
             }
             else {
