@@ -54,6 +54,8 @@ export declare function getMigrationLockPath(indexDir: string): string;
  * database has them: there the index was switched on already, and `upgradeSearchIndex` takes the pieces over.
  */
 export declare function hasPiecesPerExchange(db: Database.Database): boolean;
+/** The + keeps SQLite from going through all stale rows, for every single text, instead of the few with this hash. */
+export declare const MARK_COPIES = "UPDATE exchanges SET embedding_version = ? WHERE text_hash = ? AND +embedding_version = ?";
 /**
  * Bring stale exchanges up to date until about `budget` pieces were embedded or nothing is left. A copy
  * of a text that has its pieces costs nothing. Protected by the migration lock; does nothing if another

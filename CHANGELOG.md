@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1-local.7] - 2026-12-27
+
+### Fixed
+
+- `index --upgrade-search` went through all unfinished exchanges for every single
+  text, about a quarter of a second each in a database of 128,000. Results were right.
+
 ## [1.6.1-local.6] - 2026-12-27
 
 Merges the two lines of this fork: whole exchanges by meaning and keywords, and each text once.

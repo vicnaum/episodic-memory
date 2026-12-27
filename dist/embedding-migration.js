@@ -129,6 +129,8 @@ async function addHashes(db, pause) {
         await pause();
     }
 }
+/** The + keeps SQLite from going through all stale rows, for every single text, instead of the few with this hash. */
+export const MARK_COPIES = 'UPDATE exchanges SET embedding_version = ? WHERE text_hash = ? AND +embedding_version = ?';
 /**
  * Bring stale exchanges up to date until about `budget` pieces were embedded or nothing is left. A copy
  * of a text that has its pieces costs nothing. Protected by the migration lock; does nothing if another
@@ -182,8 +184,7 @@ export async function runMigrationBatch(db, indexDir, budget, embedPiece, pause 
                         addPieces(db, addText(db, hash, user, assistant), pieces);
                     const self = db.prepare('UPDATE exchanges SET embedding_version = ? WHERE id = ? AND embedding_version < ?')
                         .run(target, row.id, target).changes;
-                    return !on ? self : self + db.prepare(`UPDATE exchanges SET embedding_version = ?
-            WHERE text_hash = ? AND embedding_version = ?`).run(target, hash, START_ONLY_EMBEDDING_VERSION).changes;
+                    return !on ? self : self + db.prepare(MARK_COPIES).run(target, hash, START_ONLY_EMBEDDING_VERSION).changes;
                 }).immediate();
             }
         }
