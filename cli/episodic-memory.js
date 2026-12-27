@@ -94,7 +94,10 @@ async function main() {
   try {
     const distDir = join(__dirname, '../dist');
 
-    if (command !== '--help' && command !== '-h' && command !== undefined) {
+    // `index` explains itself without any dependency, so asking for its help must not install them.
+    const onlyHelp = command === undefined || command === '--help' || command === '-h' ||
+      (command === 'index' && args.some(arg => arg === '--help' || arg === '-h'));
+    if (!onlyHelp) {
       await ensureDeps();
     }
 

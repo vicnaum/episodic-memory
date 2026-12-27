@@ -91,7 +91,8 @@ describe("cli/episodic-memory.js dispatcher — dependency self-heal", () => {
 		}
 	}, 20_000);
 
-	it("does not attempt an install for --help", async () => {
+	it.each([["--help"], ["index", "--help"], ["index", "--compact", "--help"], ["index", "-c", "2", "-h"]])("does not attempt an install for help: %s %s %s %s", async (...given) => {
+		const cliArgs = given.filter((arg) => typeof arg === "string");
 		root = mkdtempSync(join(tmpdir(), "episodic-memory-cli-root-"));
 		binDir = mkdtempSync(join(tmpdir(), "episodic-memory-cli-bin-"));
 
@@ -110,7 +111,7 @@ describe("cli/episodic-memory.js dispatcher — dependency self-heal", () => {
 		const output = await new Promise<string>((resolve, reject) => {
 			const child = spawnProcess(
 				process.execPath,
-				[DISPATCHER_PATH, "--help"],
+				[DISPATCHER_PATH, ...cliArgs],
 				{
 					cwd: root,
 					env: {
