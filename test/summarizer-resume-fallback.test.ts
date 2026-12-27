@@ -39,3 +39,33 @@ it('rejects a placeholder or failed success subtype without another call', async
     expect(query).toHaveBeenCalledTimes(1);
   }
 });
+
+const rows = (...messages: string[]) => messages.map(userMessage => ({ userMessage, assistantMessage: 'answer' })) as ConversationExchange[];
+
+it('keeps the messages of the user whole as long as they fit', () => {
+  const messages = ['task ' + 'a'.repeat(9000), 'b'.repeat(3000) + ' end', 'short', 'c'.repeat(8000) + ' end'];
+  const text = formatConversationText(rows(...messages));
+  for (const message of messages) expect(text).toContain(message);
+});
+
+it('otherwise shortens only the longest, in the middle and all to the same length', () => {
+  const pastes = [1, 2, 3, 4].map(i => `begin${i} ` + 'x'.repeat(20000) + ` request${i}`);
+  const short = ['yes', 'do the second one', 'y'.repeat(1500)];
+  const text = formatConversationText(rows('the task', ...pastes, ...short));
+  expect(text.length).toBeLessThanOrEqual(30000);
+  expect(text.length).toBeGreaterThan(29900);
+  for (const message of ['the task', ...short]) expect(text).toContain(message);
+  const lines = text.split('\n').filter(line => line.includes('begin'));
+  expect(lines).toHaveLength(4);
+  lines.reverse().forEach((line, i) => expect(line).toMatch(new RegExp(`^User: begin${i + 1} x+ … x+ request${i + 1}$`)));
+  expect(new Set(lines.map(line => line.length)).size).toBe(1);
+});
+
+it('leaves out the oldest later messages when there are too many, and never halves an emoji', () => {
+  const text = formatConversationText(rows('the task', ...Array.from({ length: 300 }, (_, i) => `message${i} ` + '😀'.repeat(200))));
+  expect(text.length).toBeLessThanOrEqual(30000);
+  expect(text).toContain('message299 ');
+  expect(text).not.toContain('message0 ');
+  expect(text).toMatch(/\n…\nLast answer: answer$/);
+  expect(text.isWellFormed()).toBe(true);
+});

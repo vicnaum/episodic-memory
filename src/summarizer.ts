@@ -272,15 +272,49 @@ function cut(text: string, limit: number): string {
   return text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
+/** Leaves the middle out: a long message often is a paste, with the request before or after it. */
+function cutMiddle(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const head = Math.ceil((limit - 3) / 2);
+  return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, '') + ' … ' +
+    text.slice(text.length - (limit - 3 - head)).replace(/^[\uDC00-\uDFFF]/, '');
+}
+
+/** The highest limit at which all messages fit into `room`, each `extra` characters longer in the text. */
+function sharedLimit(lengths: number[], room: number, extra: number): number {
+  let left = room - lengths.length * extra;
+  const sorted = [...lengths].sort((a, b) => a - b);
+  for (let i = 0; i < sorted.length; i++) {
+    const share = Math.floor(left / (sorted.length - i));
+    if (sorted[i] > share) return share;
+    left -= sorted[i];
+  }
+  return Infinity;
+}
+
+const EXCERPT_CHARS = 30000;
+/** Below this a message says too little: then the oldest ones after the task are left out instead. */
+const MIN_MESSAGE_CHARS = 200;
+
+/**
+ * What the summary is made from: the first message, the later ones from the newest back, the last answer.
+ * The user's messages are kept whole when they fit. Otherwise the short ones stay whole, and all longer
+ * ones get the same limit, as high as the space allows.
+ */
 export function formatConversationText(exchanges: ConversationExchange[]): string {
-  const first = cut(exchanges[0]?.userMessage ?? '', 4000);
-  const last = cut([...exchanges].reverse().find(e => !!e.assistantMessage.trim())?.assistantMessage ?? '', 6000);
-  let text = 'Task: ' + first;
-  const ending = '\nLast answer: ' + last;
-  const room = 30000 - ending.length;
-  for (let i = exchanges.length - 1; i > 0; --i) {
-    const line = '\nUser: ' + cut(exchanges[i].userMessage, 500);
-    if (text.length + line.length > room - 2) {
+  const ending = '\nLast answer: ' +
+    cut([...exchanges].reverse().find(e => !!e.assistantMessage.trim())?.assistantMessage ?? '', 6000);
+  const [first = '', ...later] = exchanges.map(e => e.userMessage);
+  const label = '\nUser: ';
+  const room = EXCERPT_CHARS - ending.length - 'Task: '.length - 2;
+  const limit = sharedLimit([first.length, ...later.map(m => m.length)], room, label.length);
+  // The task itself may take more than the others.
+  const task = cutMiddle(first, Math.max(limit, 4000));
+  const rest = Math.max(MIN_MESSAGE_CHARS, sharedLimit(later.map(m => m.length), room - task.length, label.length));
+  let text = 'Task: ' + task;
+  for (const message of later.reverse()) {
+    const line = label + cutMiddle(message, rest);
+    if (text.length + line.length > EXCERPT_CHARS - ending.length - 2) {
       text += '\n…';
       break;
     }
