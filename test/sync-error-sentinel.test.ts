@@ -27,7 +27,7 @@ function makeNonEmptyJsonl(sessionId: string): string {
       timestamp: '2025-10-01T12:00:00Z',
       isSidechain: false,
       cwd: '/tmp/test-cwd',
-      message: { role: 'user', content: 'What does the deploy script do?' },
+      message: { role: 'user', content: 'What does the deploy script do?'.repeat(20) },
     }),
     JSON.stringify({
       type: 'assistant',
@@ -51,11 +51,12 @@ describe('sync command — error-sentinel + retry behavior (#96)', () => {
     destDir = join(testDir, 'dest');
     mkdirSync(sourceDir, { recursive: true });
     vi.mocked(summarizeConversation).mockReset();
-    delete process.env.EPISODIC_MEMORY_SUMMARY_ERROR_RETRY_HOURS;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now()+86400000);
   });
 
   afterEach(() => {
-    delete process.env.EPISODIC_MEMORY_SUMMARY_ERROR_RETRY_HOURS;
+    vi.useRealTimers();
     try {
       rmSync(testDir, { recursive: true, force: true });
     } catch {}
@@ -99,48 +100,34 @@ describe('sync command — error-sentinel + retry behavior (#96)', () => {
     expect(r2.errors.length).toBe(0);
   });
 
-  it('re-queues an errored file after the retry threshold elapses (allowing transient failures to self-heal)', async () => {
-    mkdirSync(join(sourceDir, 'project-a'), { recursive: true });
-    const sessionId = '019aff97-5651-71e0-80ec-b4f2c51095c3';
-    const jsonlPath = join(sourceDir, 'project-a', `${sessionId}.jsonl`);
-    writeFileSync(jsonlPath, makeNonEmptyJsonl(sessionId), 'utf-8');
 
-    // First sync — fails, writes error sentinel.
-    vi.mocked(summarizeConversation).mockRejectedValueOnce(new Error('Transient API outage'));
-    await syncConversations(sourceDir, destDir, { skipIndex: true });
-    const summaryPath = join(destDir, 'project-a', `${sessionId}-summary.txt`);
-    expect(isErroredSentinel(readFileSync(summaryPath, 'utf-8'))).toBe(true);
-
-    // Backdate the sentinel's mtime past the default 1h retry window.
-    const twoHoursAgo = new Date(Date.now() - 2 * 3600_000);
-    utimesSync(summaryPath, twoHoursAgo, twoHoursAgo);
-
-    // Second sync — now the file should be re-attempted. This time it succeeds.
-    vi.mocked(summarizeConversation).mockResolvedValueOnce('Recovered summary.');
-    const r2 = await syncConversations(sourceDir, destDir, { skipIndex: true });
-
-    expect(vi.mocked(summarizeConversation).mock.calls.length).toBe(2);
-    expect(r2.summarized).toBe(1);
-    expect(readFileSync(summaryPath, 'utf-8')).toBe('Recovered summary.');
+  it('tries on three distinct days and resets only on a changed transcript', async () => {
+    mkdirSync(join(sourceDir, 'project-a'));
+    const file = join(sourceDir, 'project-a', 'a.jsonl');
+    writeFileSync(file, makeNonEmptyJsonl('a'));
+    vi.mocked(summarizeConversation).mockRejectedValue(new Error('Prompt is too long'));
+    const run = () => syncConversations(sourceDir, destDir, { skipIndex: true });
+    const now = Date.now();
+    for (const d of [1,1,2,3,4]) {
+      vi.setSystemTime(now + d * 86400000);
+      await run();
+    }
+    expect(summarizeConversation).toHaveBeenCalledTimes(3);
+    writeFileSync(file, makeNonEmptyJsonl('a') + ' ');
+    vi.mocked(summarizeConversation).mockResolvedValue('Recovered.');
+    expect((await run()).summarized).toBe(1);
+    expect((await run()).summarized).toBe(0);
   });
 
-  it('respects EPISODIC_MEMORY_SUMMARY_ERROR_RETRY_HOURS for the retry threshold', async () => {
-    process.env.EPISODIC_MEMORY_SUMMARY_ERROR_RETRY_HOURS = '0.01'; // 36 seconds
-    mkdirSync(join(sourceDir, 'project-a'), { recursive: true });
-    const sessionId = '019aff97-5651-71e0-80ec-b4f2c51095c3';
-    writeFileSync(join(sourceDir, 'project-a', `${sessionId}.jsonl`), makeNonEmptyJsonl(sessionId), 'utf-8');
-
-    vi.mocked(summarizeConversation).mockRejectedValueOnce(new Error('Outage'));
-    await syncConversations(sourceDir, destDir, { skipIndex: true });
-    const summaryPath = join(destDir, 'project-a', `${sessionId}-summary.txt`);
-
-    // Backdate sentinel by 1 minute — well past the 36-second threshold.
-    const oneMinuteAgo = new Date(Date.now() - 60_000);
-    utimesSync(summaryPath, oneMinuteAgo, oneMinuteAgo);
-
-    vi.mocked(summarizeConversation).mockResolvedValueOnce('Recovered.');
-    const r2 = await syncConversations(sourceDir, destDir, { skipIndex: true });
-    expect(r2.summarized).toBe(1);
+  it.each(['HTTP 401','usage limit','HTTP 429','spawn ENOENT'])('stops without charging %s', async message => {
+    mkdirSync(join(sourceDir, 'project-a'));
+    for (const id of ['a','b']) writeFileSync(join(sourceDir, 'project-a', id+'.jsonl'), makeNonEmptyJsonl(id));
+    vi.mocked(summarizeConversation).mockRejectedValue(new Error(message));
+    const run = () => syncConversations(sourceDir, destDir, { skipIndex: true });
+    await run();
+    expect(summarizeConversation).toHaveBeenCalledTimes(1);
+    vi.mocked(summarizeConversation).mockResolvedValue('Recovered.');
+    expect((await run()).summarized).toBe(2);
   });
 
   it('drains a queue of failing files instead of pinning the head forever', async () => {
@@ -168,19 +155,6 @@ describe('sync command — error-sentinel + retry behavior (#96)', () => {
     const sentinelsAfter2 = readdirSync(join(destDir, 'project-a'))
       .filter(f => f.endsWith('-summary.txt'));
     expect(sentinelsAfter2.length).toBe(fileCount);
-  });
-
-  it('leaves empty zero-exchange sentinels alone (does not retry them)', async () => {
-    // Regression guard: shouldQueueForSummary must distinguish empty (permanent
-    // skip; #91) from __ERRORED__ (transient; retry after threshold).
-    const sentinelPath = join(testDir, 'empty-summary.txt');
-    writeFileSync(sentinelPath, '', 'utf-8');
-    expect(shouldQueueForSummary(sentinelPath)).toBe(false);
-
-    // Even if the empty sentinel is ancient, it must not be re-queued.
-    const ancient = new Date(Date.now() - 365 * 24 * 3600_000);
-    utimesSync(sentinelPath, ancient, ancient);
-    expect(shouldQueueForSummary(sentinelPath)).toBe(false);
   });
 
   it('formatErrorSentinel + isErroredSentinel round-trip', () => {

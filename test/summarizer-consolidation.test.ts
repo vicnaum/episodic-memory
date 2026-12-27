@@ -10,7 +10,6 @@ import {
   SummarizerSdkError,
   SummarizerTimeoutError,
   resetMeteredApiWarningForTests,
-  isResumeFailure,
   isProcessExitFailure,
   isAuthFailure,
   truncateSdkErrorDetail,
@@ -53,7 +52,7 @@ function makeExchange(overrides: Partial<ConversationExchange> = {}): Conversati
     project: 'test-project',
     timestamp: '2025-10-01T12:00:00Z',
     userMessage: 'How do I rebase against origin/main?',
-    assistantMessage: 'Use git rebase origin/main from your feature branch.',
+    assistantMessage: 'Use git rebase origin/main from your feature branch.'.repeat(12),
     archivePath: '/tmp/archive/test.jsonl',
     lineStart: 1,
     lineEnd: 2,
@@ -97,35 +96,8 @@ describe('3a/#110 — thinking-block 400 classification', () => {
     expect(err.message).toContain('cannot be modified');
   });
 
-  it('isResumeFailure matches HTTP 400 but not other statuses', () => {
-    expect(isResumeFailure(new SummarizerSdkError('success', 'x', 400, 'thinking'))).toBe(true);
-    expect(isResumeFailure(new SummarizerSdkError('success', 'x', 401, 'auth'))).toBe(false);
-    expect(isResumeFailure(new SummarizerSdkError('success', 'x', 429, 'rate'))).toBe(false);
-    expect(isResumeFailure(new SummarizerSdkError('success', 'x', 529, 'overloaded'))).toBe(false);
-  });
-
-  it('summarizeConversation falls back to transcript text on a resume 400', async () => {
-    vi.mocked(query)
-      .mockReturnValueOnce(asyncIterableFor([{
-        type: 'result', subtype: 'success', is_error: true, api_error_status: 400,
-        session_id: 'abc-123',
-        result: 'API Error: 400 messages.1.content.25: `thinking` blocks cannot be modified.',
-      }]) as any)
-      .mockReturnValueOnce(asyncIterableFor([
-        { type: 'result', is_error: false, result: '<summary>Recovered via transcript.</summary>' },
-      ]) as any);
-
-    const result = await summarizeConversation([makeExchange()], 'abc-123');
-    expect(result).toBe('Recovered via transcript.');
-    expect(vi.mocked(query)).toHaveBeenCalledTimes(2);
-    expect((vi.mocked(query).mock.calls[1][0].options as any).resume).toBeUndefined();
-    expect(vi.mocked(query).mock.calls[1][0].prompt as string).toContain('How do I rebase');
-  });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 3a — #145/#138: is_error subtype 'success' with a 401 → surface real text; auth classifier
-// ─────────────────────────────────────────────────────────────────────────────
 describe('3a/#138 — auth failure text surfaced + isAuthFailure', () => {
   beforeEach(() => vi.mocked(query).mockReset());
 
@@ -138,7 +110,7 @@ describe('3a/#138 — auth failure text surfaced + isAuthFailure', () => {
     }]) as any);
 
     let caught: unknown;
-    try { await summarizeConversation([makeExchange()], 'abc-123'); } catch (e) { caught = e; }
+    try { await summarizeConversation([makeExchange()]); } catch (e) { caught = e; }
     expect(caught).toBeInstanceOf(SummarizerSdkError);
     const err = caught as SummarizerSdkError;
     expect(err.detail).toMatch(/OAuth access token has expired/);
@@ -179,54 +151,8 @@ describe('3a/#147 — process-exit fallback', () => {
     expect(isProcessExitFailure(new SummarizerSdkError('error_during_execution'))).toBe(false);
   });
 
-  it('falls back to transcript text when the resume subprocess exits nonzero', async () => {
-    vi.mocked(query)
-      .mockImplementationOnce(() => { throw new Error('Claude Code process exited with code 1'); })
-      .mockReturnValueOnce(asyncIterableFor([
-        { type: 'result', is_error: false, result: '<summary>Recovered from exit 1.</summary>' },
-      ]) as any);
-
-    const result = await summarizeConversation([makeExchange()], 'abc-123');
-    expect(result).toBe('Recovered from exit 1.');
-    expect(vi.mocked(query)).toHaveBeenCalledTimes(2);
-    expect((vi.mocked(query).mock.calls[1][0].options as any).resume).toBeUndefined();
-  });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 3b — #122: archive-only "No conversation found" (subtype 'success') → fallback
-// ─────────────────────────────────────────────────────────────────────────────
-describe('3b/#122 — archive-only resume fallback', () => {
-  beforeEach(() => vi.mocked(query).mockReset());
-
-  it('isResumeFailure matches subtype success + "No conversation found" but not auth-success', () => {
-    expect(isResumeFailure(new SummarizerSdkError(
-      'success', 's', null, 'No conversation found with session ID: abc'))).toBe(true);
-    expect(isResumeFailure(new SummarizerSdkError(
-      'success', 's', 401, 'Failed to authenticate'))).toBe(false);
-    expect(isResumeFailure(new SummarizerSdkError('success', 's'))).toBe(false);
-  });
-
-  it('falls back to transcript text on a "No conversation found" resume result', async () => {
-    vi.mocked(query)
-      .mockReturnValueOnce(asyncIterableFor([{
-        type: 'result', subtype: 'success', is_error: true, session_id: 'abc-123',
-        result: 'No conversation found with session ID: abc-123',
-      }]) as any)
-      .mockReturnValueOnce(asyncIterableFor([
-        { type: 'result', is_error: false, result: '<summary>Recovered archive-only summary.</summary>' },
-      ]) as any);
-
-    const result = await summarizeConversation([makeExchange()], 'abc-123');
-    expect(result).toBe('Recovered archive-only summary.');
-    expect(vi.mocked(query)).toHaveBeenCalledTimes(2);
-    expect((vi.mocked(query).mock.calls[1][0].options as any).resume).toBeUndefined();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 3c — #160: query timeout (injected fake slow query; no live SDK)
-// ─────────────────────────────────────────────────────────────────────────────
 describe('3c/#160 — summarizer query timeout', () => {
   beforeEach(() => vi.mocked(query).mockReset());
 

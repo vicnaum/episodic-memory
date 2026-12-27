@@ -27,7 +27,7 @@ function ompExchange(over: Partial<ConversationExchange> = {}): ConversationExch
     project: 'p',
     timestamp: '2026-01-01T12:00:00Z',
     userMessage: 'Add OMP as a fifth harness',
-    assistantMessage: 'Wired parseOmpConversation through the dispatch and detection.',
+    assistantMessage: 'Wired parseOmpConversation through the dispatch and detection.'.repeat(12),
     archivePath: '/tmp/archive/omp-sess_abc.jsonl',
     lineStart: 2,
     lineEnd: 3,

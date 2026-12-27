@@ -1,8 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, utimesSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { syncConversations } from '../src/sync.js';
+vi.mock('../src/embeddings.js', () => ({
+  initEmbeddings: vi.fn(), generateExchangeEmbedding: vi.fn(async () => new Array(384).fill(0.1))
+}));
 import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 
@@ -162,6 +165,7 @@ describe('sync command', () => {
       'utf-8'
     );
 
+    utimesSync(subagentFile, 1, 1);
     const result = await syncConversations(sourceDir, destDir, { skipIndex: true });
 
     expect(result.copied).toBe(1);
@@ -272,6 +276,7 @@ describe('sync command', () => {
         message: { role: 'user', content: 'unanswered question' }
       });
       writeFileSync(join(sourceDir, 'project-a', `${id}.jsonl`), content, 'utf-8');
+      utimesSync(join(sourceDir, 'project-a', `${id}.jsonl`), 1, 1);
     }
 
     // First sync: sentinel up to summaryLimit (default 10).

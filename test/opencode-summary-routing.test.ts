@@ -27,7 +27,7 @@ function opencodeExchange(over: Partial<ConversationExchange> = {}): Conversatio
     project: 'p',
     timestamp: '2025-10-01T12:00:00Z',
     userMessage: 'Add retry to the opencode exporter',
-    assistantMessage: 'Wrapped exportOpencodeSessions in a per-session try/catch.',
+    assistantMessage: 'Wrapped exportOpencodeSessions in a per-session try/catch.'.repeat(12),
     archivePath: '/tmp/archive/opencode-ses_abc.jsonl',
     lineStart: 1,
     lineEnd: 2,

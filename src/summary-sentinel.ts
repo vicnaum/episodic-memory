@@ -1,76 +1,113 @@
-import * as fs from 'fs';
+import fs from 'fs';
+import path from 'path';
+import { createHash } from 'crypto';
+import type { ConversationExchange } from './types.js';
 
-/**
- * Sentinel file format for `<archive>/<project>/<session>-summary.txt`:
- *
- * - File missing → conversation has not been processed; queue for summarization.
- * - File empty → permanent skip (zero-exchange / metadata-only file; #91).
- * - File starts with `__ERRORED__\n` → previous summarization failed.
- *   Skip-then-retry: if mtime is older than the retry threshold, the file is
- *   re-queued; otherwise it's treated as "recently failed, leave alone".
- * - Anything else → real summary content.
- *
- * The error-marker path is what fixes #96: previously a failed summarization
- * wrote no sentinel at all, so the file re-queued every sync run forever and
- * could pin the head of the queue.
- */
 export const ERROR_MARKER = '__ERRORED__';
-const ERROR_MARKER_PREFIX = `${ERROR_MARKER}\n`;
-const DEFAULT_RETRY_MS = 3600_000; // 1 hour
-
 export function formatErrorSentinel(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return `${ERROR_MARKER}\n${new Date().toISOString()}\n${message}\n`;
+  return ERROR_MARKER + '\n' + new Date().toISOString() + '\n' + String(error) + '\n';
 }
 
 export function isErroredSentinel(content: string): boolean {
-  return content.startsWith(ERROR_MARKER_PREFIX);
+  return content.startsWith(ERROR_MARKER + '\n') ||
+    content.trim() === 'Error: Unable to summarize conversation.';
 }
 
-function getErrorRetryMs(): number {
-  const raw = process.env.EPISODIC_MEMORY_SUMMARY_ERROR_RETRY_HOURS;
-  if (!raw) return DEFAULT_RETRY_MS;
-  const hours = parseFloat(raw);
-  return Number.isFinite(hours) && hours > 0 ? hours * 3600_000 : DEFAULT_RETRY_MS;
-}
-
-/**
- * True when the sentinel at `summaryPath` represents a real summary —
- * a non-empty file that is not an error marker. Empty zero-exchange
- * sentinels and error sentinels both return false. Use this for callers
- * that care about "is this conversation summarized and useful" (stats,
- * verify, search).
- */
-export function hasRealSummary(summaryPath: string): boolean {
-  if (!fs.existsSync(summaryPath)) return false;
-  let content: string;
+export function hasRealSummary(file: string): boolean {
   try {
-    content = fs.readFileSync(summaryPath, 'utf-8');
-  } catch {
-    return false;
+    const text = fs.readFileSync(file, 'utf8');
+    return !!text.trim() && !isErroredSentinel(text);
+  } catch { return false; }
+}
+
+const quiet = 6 * 3600000;
+const day = () => new Date().toISOString().slice(0, 10);
+type State = { version: string; attempts: number; date: string; empty?: boolean };
+
+function stateFor(file: string): State | undefined {
+  try { return JSON.parse(fs.readFileSync(file + '.state', 'utf8')); }
+  catch (error: any) {
+    if (error.code !== 'ENOENT') throw error;
   }
-  if (content.length === 0) return false;
-  if (isErroredSentinel(content)) return false;
-  return true;
 }
 
-/**
- * True when the conversation at `summaryPath` should be (re-)summarized:
- * no sentinel yet, or a stale error marker.
- */
-export function shouldQueueForSummary(summaryPath: string): boolean {
-  if (!fs.existsSync(summaryPath)) return true;
-  let content: string;
-  try {
-    content = fs.readFileSync(summaryPath, 'utf-8');
-  } catch {
-    return false;
+function version(stat: fs.Stats): string {
+  return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
+}
+
+export function shouldQueueForSummary(file: string): boolean {
+  const stat = fs.statSync(file.replace(/-summary\.txt$/, '.jsonl'));
+  if (Date.now() - stat.mtimeMs < quiet) return false;
+  const state = stateFor(file);
+  if (state) {
+    if (state.version !== version(stat)) return true;
+    if (state.empty || state.attempts >= 3 || (state.date === day() && state.attempts > 0)) return false;
+    return !!state.attempts || !hasRealSummary(file);
   }
-  if (!isErroredSentinel(content)) return false;
-  try {
-    const stat = fs.statSync(summaryPath);
-    return Date.now() - stat.mtimeMs >= getErrorRetryMs();
-  } catch {
-    return false;
+  // Old notes have no version. Allow for timestamp rounding on archive copies.
+  return !hasRealSummary(file) || stat.mtimeMs > fs.statSync(file).mtimeMs + 1000;
+}
+
+function publish(file: string, value: string) {
+  const temp = file + '.tmp.' + process.pid;
+  fs.writeFileSync(temp, value, { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+// CLI writers hold the sync lock. Identical texts can still be in the same parallel batch.
+export class SummaryBatch {
+  stopped = false;
+  private running = new Map<string, Promise<string>>();
+  constructor(private root: string) {}
+
+  async write(source: string, exchanges: ConversationExchange[]): Promise<boolean> {
+    const file = source.replace(/\.jsonl$/, '-summary.txt');
+    if (this.stopped || !shouldQueueForSummary(file)) return false;
+    const current = version(fs.statSync(source));
+    const prior = stateFor(file);
+    const state: State = { version: current, attempts: 0, date: day() };
+    const save = () => publish(file + '.state', JSON.stringify(state));
+    if (!exchanges.length) {
+      if (!fs.existsSync(file)) publish(file, '');
+      state.empty = true;
+      save();
+      return false;
+    }
+    const { formatConversationText, localSummary, summarizeConversation, stopsSummaryBatch } =
+      await import('./summarizer.js');
+    let text = localSummary(exchanges);
+    if (text === undefined) {
+      const hash = createHash('sha256').update(formatConversationText(exchanges)).digest('hex');
+      const cache = path.join(this.root, '.summary-cache', hash);
+      if (hasRealSummary(cache)) text = fs.readFileSync(cache, 'utf8');
+      else {
+        if (this.stopped) return false;
+        let pending = this.running.get(hash);
+        if (!pending) {
+          pending = summarizeConversation(exchanges);
+          this.running.set(hash, pending);
+        }
+        try {
+          text = await pending;
+          if (!text.trim() || isErroredSentinel(text)) throw new Error('Invalid summary');
+        } catch (error) {
+          if (stopsSummaryBatch(error)) this.stopped = true;
+          else {
+            state.attempts = (prior?.version === current ? prior.attempts : 0) + 1;
+            save();
+            if (!hasRealSummary(file)) publish(file, formatErrorSentinel(error));
+          }
+          throw error;
+        } finally {
+          this.running.delete(hash);
+        }
+        fs.mkdirSync(path.dirname(cache), { recursive: true });
+        publish(cache, text);
+      }
+    }
+    if (version(fs.statSync(source)) !== current) throw new Error('Transcript changed during summary');
+    publish(file, text);
+    save();
+    return true;
   }
 }

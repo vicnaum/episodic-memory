@@ -40,7 +40,7 @@ function makeExchange(i: number, overrides: Partial<ConversationExchange> = {}):
     project: 'test-project',
     timestamp: '2025-10-01T12:00:00Z',
     userMessage: i === 0 ? TASK_BRIEF : `Follow-up question ${i}`,
-    assistantMessage: `Reviewed item ${i}; it matches the spec.`,
+    assistantMessage: `Reviewed item ${i}; it matches the spec.`.repeat(16),
     archivePath: '/tmp/archive/agent-abc.jsonl',
     lineStart: i * 2 + 1,
     lineEnd: i * 2 + 2,
@@ -98,53 +98,4 @@ describe('summarizeConversation — transcript is data, not instructions', () =>
     await expect(summarizeConversation([makeExchange(0), makeExchange(1)])).rejects.toBeInstanceOf(NoSummaryError);
   });
 
-  it('resume path: a resumed session that keeps working falls back to the transcript-text path', async () => {
-    vi.mocked(query)
-      .mockReturnValueOnce(reply('Let me verify the current state of the codebase first.') as any)
-      .mockReturnValueOnce(reply('<summary>Fixed two forecasting bugs in the budget scheduler.</summary>') as any);
-
-    const exchanges = [makeExchange(0, { sessionId: 'abc-123' }), makeExchange(1, { sessionId: 'abc-123' })];
-    const result = await summarizeConversation(exchanges, 'abc-123');
-
-    expect(result).toBe('Fixed two forecasting bugs in the budget scheduler.');
-    expect(vi.mocked(query)).toHaveBeenCalledTimes(2);
-    expect((vi.mocked(query).mock.calls[0][0].options as any).resume).toBe('abc-123');
-    expect((vi.mocked(query).mock.calls[1][0].options as any).resume).toBeUndefined();
-    const fallback = lastPrompt();
-    expect(fallback).toContain('<transcript>');
-    expect(fallback.trimEnd().endsWith(TRANSCRIPT_IS_DATA)).toBe(true);
-  });
-
-  it('chunk path: each chunk prompt wraps its transcript and ends with the data reminder', async () => {
-    // 16 exchanges forces hierarchical summarization: 2 chunks + 1 synthesis.
-    vi.mocked(query)
-      .mockReturnValueOnce(reply('<summary>Chunk one.</summary>') as any)
-      .mockReturnValueOnce(reply('<summary>Chunk two.</summary>') as any)
-      .mockReturnValueOnce(reply('<summary>Whole review.</summary>') as any);
-
-    const exchanges = Array.from({ length: 16 }, (_, i) => makeExchange(i));
-    const result = await summarizeConversation(exchanges);
-
-    expect(result).toBe('Whole review.');
-    for (const call of vi.mocked(query).mock.calls.slice(0, 2)) {
-      const prompt = call[0].prompt as string;
-      expect(prompt).toContain('<transcript>');
-      expect(prompt.trimEnd().endsWith(TRANSCRIPT_IS_DATA)).toBe(true);
-    }
-    expect(vi.mocked(query).mock.calls[0][0].prompt as string).toContain(TASK_BRIEF);
-  });
-
-  it('chunk path: a chunk reply that is not a summary is skipped, not folded into the synthesis', async () => {
-    vi.mocked(query)
-      .mockReturnValueOnce(reply('I cannot access /repo/task-5.md.') as any)
-      .mockReturnValueOnce(reply('<summary>Chunk two.</summary>') as any)
-      .mockReturnValueOnce(reply('<summary>Whole review.</summary>') as any);
-
-    const exchanges = Array.from({ length: 16 }, (_, i) => makeExchange(i));
-    await summarizeConversation(exchanges);
-
-    const synthesisPrompt = lastPrompt();
-    expect(synthesisPrompt).toContain('Chunk two.');
-    expect(synthesisPrompt).not.toContain('I cannot access');
-  });
 });

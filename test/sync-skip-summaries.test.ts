@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync } from 'fs';
+import { utimesSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -28,7 +28,7 @@ function makeNonEmptyJsonl(sessionId: string): string {
       timestamp: '2025-10-01T12:00:00Z',
       isSidechain: false,
       cwd: '/tmp/test-cwd',
-      message: { role: 'user', content: 'How does the sync command work?' },
+      message: { role: 'user', content: 'How does the sync command work?'.repeat(20) },
     }),
     JSON.stringify({
       type: 'assistant',
@@ -70,6 +70,7 @@ describe('sync command — EPISODIC_MEMORY_SKIP_SUMMARIES', () => {
     destDir = join(testDir, 'dest');
     mkdirSync(join(sourceDir, 'project-a'), { recursive: true });
     writeFileSync(join(sourceDir, 'project-a', `${SESSION_ID}.jsonl`), makeNonEmptyJsonl(SESSION_ID), 'utf-8');
+    utimesSync(join(sourceDir, 'project-a', `${SESSION_ID}.jsonl`), 1, 1);
     vi.mocked(summarizeConversation).mockReset();
   });
 
