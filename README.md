@@ -479,6 +479,8 @@ Search indexed conversations using semantic similarity or exact text matching.
   user and assistant text, where any query word may match and rare words weigh
   more). The keyword ranking counts half and lists main-thread exchanges before
   sidechains. A result found only by keyword shows no match percentage.
+  For a single word that looks like a name from code (commit id, file name,
+  camelCase) keywords count double.
 - `vector` ranks by semantic similarity alone.
 - `text` matches exchanges that contain every query word as a case-insensitive
   substring, in any order, newest first. It is best for exact strings (git SHAs,

@@ -18,7 +18,7 @@ vi.mock('../src/embeddings.js', () => ({
 import { initDatabase, insertExchange, deleteExchange } from '../src/db.js';
 import { countStale, hasPiecesPerExchange, runMigrationBatch, upgradeSearchIndex } from '../src/embedding-migration.js';
 import { keywordsComplete, searchIndexOn } from '../src/search-index.js';
-import { searchConversations } from '../src/search.js';
+import { isIdentifier, searchConversations } from '../src/search.js';
 import { embedExchange } from '../src/index-file.js';
 import { continuationPieces, exchangeText } from '../src/pieces.js';
 import { compactDatabase } from '../src/compact.js';
@@ -210,4 +210,36 @@ it('compact packs the piece vectors, drops texts nobody has and keeps every resu
   expect(count('SELECT count(*) FROM vec_text_pieces_chunks')).toBe(1);
   expect([words('topic9'), words('topic2')]).toEqual([0, 1]);
   expect(await search()).toEqual(before);
+});
+
+it('completes what a process with the earlier form still stores after its tables were taken over', async () => {
+  await add('a', long('zebra @1'));
+  const n = pieces();
+  // It makes its empty tables again, knows no hash, and calls everything complete - also a long one it failed to store fully.
+  db.exec(`CREATE TABLE exchange_pieces (piece_id INTEGER PRIMARY KEY, exchange_id TEXT NOT NULL, piece_index INTEGER NOT NULL);
+    CREATE VIRTUAL TABLE vec_pieces USING vec0(embedding FLOAT[384])`);
+  await add('short', 'walrus @3');
+  await add('long', long('giraffe @2'));
+  db.exec(`DELETE FROM vec_text_pieces WHERE rowid > ${n};
+    DELETE FROM text_pieces WHERE text_key IN (SELECT key FROM search_texts WHERE text_hash = (SELECT text_hash FROM exchanges WHERE id = 'long'));
+    DELETE FROM texts_fts WHERE rowid IN (SELECT key FROM search_texts WHERE text_hash IN (SELECT text_hash FROM exchanges WHERE id <> 'a'));
+    DELETE FROM search_texts WHERE text_hash IN (SELECT text_hash FROM exchanges WHERE id <> 'a');
+    UPDATE exchanges SET text_hash = NULL, embedding_version = 2 WHERE id <> 'a'`);
+  embedded.length = 0;
+  await upgradeSearchIndex(db, dir);
+  expect([hasPiecesPerExchange(db), words('walrus'), words('giraffe'), countStale(db)]).toEqual([false, 1, 1, 1]);
+  await runMigrationBatch(db, dir, 100, embedPiece);
+  expect([embedded.length, versions()]).toEqual([n, [2, 2, 2]]);
+  expect(await ids('@2', { mode: 'vector', limit: 1 })).toEqual(['long']);
+});
+
+it('puts texts with an identifier before those that only seem close, and leaves ordinary words as they are', async () => {
+  for (const q of ['9221c38b4', 'batch_limit_analysis.ipynb', 'src/db.ts', 'initDatabase', 'MEMORY-041', '1.6.1-local.6', 'версия2'])
+    expect([q, isIdentifier(q)]).toEqual([q, true]);
+  for (const q of ['keepalive', 'Homebrew', 'бабушка', 'two words', 'commit 9221c38b4', '', '?', 'why?', '...'])
+    expect([q, isIdentifier(q)]).toEqual([q, false]);
+  for (let i = 0; i < 60; i++) await add('near' + i, 'nothing of it ' + i + ' @1');
+  await add('wanted', 'fixed in 9221c38b4 @90');
+  expect(await ids('9221c38b4', { limit: 3 })).toContain('wanted');
+  expect((await ids('9221c38b4', { limit: 3 }))[0]).toBe('wanted');
 });
