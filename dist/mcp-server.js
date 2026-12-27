@@ -27207,7 +27207,7 @@ function formatCursorConversationAsMarkdown(lines) {
 }
 
 // src/version.ts
-var VERSION = "1.6.1-local.3";
+var VERSION = "1.6.1-local.4";
 
 // src/mcp-server.ts
 import fs4 from "fs";

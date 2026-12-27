@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1-local.4] - 2026-12-27
+
+### Fixed
+- Summaries never resume a session: one call on a capped excerpt, only for conversations quiet for 6 hours, at most 3 tries per version of a file.
+- `index-all` skips conversations that did not change.
+- A transcript that got shorter or different no longer replaces its archived version: the old one is kept.
+- Search shows long summaries cut to about 400 characters instead of hiding them.
+
+### Changed
+- Default summary model is `claude-haiku-5-5`.
+
 ## [Unreleased]
 
 ### Fixed
