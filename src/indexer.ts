@@ -5,6 +5,7 @@ import { parseConversation } from './parser.js';
 import { initEmbeddings, generateExchangeEmbedding } from './embeddings.js';
 import { getArchiveDir, getExcludedProjects, getConversationSourceDirs, findJsonlFiles, statIfExists } from './paths.js';
 import { SummaryBatch, shouldQueueForSummary } from './summary-sentinel.js';
+import { breathe } from './file-lock.js';
 import { copyIfNewer } from './archive.js';
 import { indexFile } from './index-file.js';
 import { shouldSkipConversation } from './sync.js';
@@ -14,7 +15,8 @@ export async function indexConversations(
   maxConversations?: number,
   concurrency = 1,
   noSummaries = false,
-  sessionId?: string
+  sessionId?: string,
+  pause: () => Promise<void> = breathe // called between files; throws when the run has to stop
 ): Promise<void> {
   const db = initDatabase();
   const root = getArchiveDir();
@@ -34,6 +36,7 @@ export async function indexConversations(
             !statIfExists(base)?.isDirectory()) continue;
         for (const name of findJsonlFiles(base, excluded)) {
           if (sessionId && !name.includes(sessionId)) continue;
+          await pause();
           const file = path.join(root, project, name);
           let change, exchanges;
           try {
@@ -74,10 +77,10 @@ export async function indexConversations(
   }
 }
 
-export function indexSession(sessionId: string, concurrency = 1, noSummaries = false) {
-  return indexConversations(undefined, 1, concurrency, noSummaries, sessionId);
+export function indexSession(sessionId: string, concurrency = 1, noSummaries = false, pause = () => breathe()) {
+  return indexConversations(undefined, 1, concurrency, noSummaries, sessionId, pause);
 }
 
-export function indexUnprocessed(concurrency = 1, noSummaries = false) {
-  return indexConversations(undefined, undefined, concurrency, noSummaries);
+export function indexUnprocessed(concurrency = 1, noSummaries = false, pause = () => breathe()) {
+  return indexConversations(undefined, undefined, concurrency, noSummaries, undefined, pause);
 }

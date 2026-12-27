@@ -61,6 +61,13 @@ export class SummaryBatch {
   private running = new Map<string, Promise<string>>();
   constructor(private root: string) {}
 
+  /** A transcript that must not be summarized: not looked at again until it changes. */
+  exclude(source: string): void {
+    const file = source.replace(/\.jsonl$/, '-summary.txt');
+    const state: State = { version: version(fs.statSync(source)), attempts: 0, date: day(), empty: true };
+    publish(file + '.state', JSON.stringify(state));
+  }
+
   async write(source: string, exchanges: ConversationExchange[]): Promise<boolean> {
     const file = source.replace(/\.jsonl$/, '-summary.txt');
     if (this.stopped || !shouldQueueForSummary(file)) return false;

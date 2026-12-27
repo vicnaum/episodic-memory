@@ -9,7 +9,7 @@ import { exportOpencodeSessions } from './opencode-sync.js';
 import { spawn } from 'child_process';
 import fs from 'fs';
 import { formatLogLine, getSyncLogPath, getSyncLockPath } from './logging.js';
-import { acquireFileLock, readLockHolder, releaseFileLock } from './file-lock.js';
+import { acquireFileLock, breathe, LockLostError, MAX_HOLD_MS, readLockHolder, releaseFileLock } from './file-lock.js';
 const args = process.argv.slice(2);
 // Reentrancy guard (#87): if this sync was triggered by a SessionStart hook
 // inside a Claude subprocess that the summarizer just spawned, exit silently.
@@ -166,6 +166,11 @@ const releaseSyncLockOnce = () => {
     releaseFileLock(syncLock);
 };
 process.on('exit', releaseSyncLockOnce);
+// A sync that waits for something forever keeps renewing its lock, so it has to end itself.
+setTimeout(() => {
+    console.error(`episodic-memory: sync gave up after ${MAX_HOLD_MS / 3600_000} hours`);
+    process.exit(1);
+}, MAX_HOLD_MS).unref();
 process.on('SIGINT', () => { releaseSyncLockOnce(); process.exit(130); });
 process.on('SIGTERM', () => { releaseSyncLockOnce(); process.exit(143); });
 process.on('SIGHUP', () => { releaseSyncLockOnce(); process.exit(129); });
@@ -202,7 +207,7 @@ async function syncAll() {
     const batch = new SummaryBatch(destDir);
     const totals = { copied: 0, skipped: 0, indexed: 0, summarized: 0, errors: [], sourcesWithSummaryWork: 0, totalNeedingSummaries: 0 };
     for (const sourceDir of sourceDirs) {
-        const result = await syncConversations(sourceDir, destDir, { ...syncOptions, summaryLimit, batch });
+        const result = await syncConversations(sourceDir, destDir, { ...syncOptions, summaryLimit, batch, pause: () => breathe(syncLock) });
         totals.copied += result.copied;
         totals.skipped += result.skipped;
         totals.indexed += result.indexed;
@@ -258,6 +263,10 @@ async function runEmbeddingMigrationPhase() {
     }
 }
 syncAll().catch(error => {
+    if (error instanceof LockLostError) {
+        console.error('episodic-memory: another sync took over; this one stops');
+        process.exit(0);
+    }
     console.error('Error syncing:', error);
     process.exit(1);
 });

@@ -4,6 +4,7 @@ import { StringDecoder } from 'string_decoder';
 import { SUMMARIZER_CONTEXT_MARKER } from './constants.js';
 import { getExcludedProjects, findJsonlFiles, statIfExists } from './paths.js';
 import { SummaryBatch, shouldQueueForSummary } from './summary-sentinel.js';
+import { breathe } from './file-lock.js';
 import { getMaxMessageBytes } from './message-size.js';
 import { copyIfNewer } from './archive.js';
 const EXCLUSION_MARKERS = [
@@ -144,6 +145,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
         summarized: 0,
         errors: []
     };
+    const pause = options.pause ?? breathe;
     // Ensure source directory exists
     if (!fs.existsSync(sourceDir)) {
         return result;
@@ -168,6 +170,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
         for (const file of files) {
             const srcFile = path.join(projectPath, file);
             const destFile = path.join(destDir, project, file);
+            await pause();
             try {
                 // Skip message-less transcripts (summarizer-spawned stubs, sessions
                 // that haven't produced content yet) before they enter the archive.
@@ -182,7 +185,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                     result.skipped++;
                 const needsIndex = !options.skipIndex && (change !== 'same' || fs.existsSync(destFile + '.pending'));
                 const needsSummary = !options.skipSummaries && shouldQueueForSummary(destFile.replace(/\.jsonl$/, '-summary.txt'));
-                if ((needsIndex || needsSummary) && shouldSkipConversation(destFile, true))
+                if (needsIndex && shouldSkipConversation(destFile, true))
                     continue;
                 if (needsIndex)
                     filesToIndex.set(destFile, change === 'append');
@@ -229,6 +232,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
             let oversizeSkipped = 0;
             const { indexFile } = await import('./index-file.js');
             for (const [file, append] of filesToIndex) {
+                await pause();
                 try {
                     const project = path.relative(destDir, file).split(path.sep)[0];
                     const exchanges = await parseConversation(file, project, file);
@@ -257,7 +261,13 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
         for (const file of filesToSummarize) {
             if (batch.stopped || batch.calls >= stopAfter)
                 break;
+            await pause();
             try {
+                // Looked for only here, not for the whole backlog in every sync, and remembered.
+                if (!filesToIndex.has(file) && shouldSkipConversation(file)) {
+                    batch.exclude(file);
+                    continue;
+                }
                 const project = path.relative(destDir, file).split(path.sep)[0];
                 const exchanges = await parseConversation(file, project, file);
                 if (await batch.write(file, exchanges))

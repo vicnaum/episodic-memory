@@ -21,6 +21,7 @@ export interface SyncResult {
 }
 export interface SyncOptions {
     batch?: SummaryBatch;
+    pause?: () => Promise<void>;
     skipIndex?: boolean;
     skipSummaries?: boolean;
     summaryLimit?: number;

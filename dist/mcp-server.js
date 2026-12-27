@@ -24800,6 +24800,7 @@ function getDbPath() {
 // src/file-lock.ts
 import * as lockfile from "proper-lockfile";
 var DEFAULT_STALE_MS = 10 * 60 * 1e3;
+var MAX_HOLD_MS = 4 * 60 * 60 * 1e3;
 
 // src/db.ts
 function migrateSchema(db) {

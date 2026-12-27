@@ -10,12 +10,14 @@
  * `sync --background` (#97).
  *
  * On disk for a held lock at `<lockPath>`:
- *   <lockPath>             — diagnostic file containing the holder's PID
+ *   <lockPath>             — the holder: its PID, and below it when it started and when it took the lock
  *   <lockPath>.lock/       — proper-lockfile's mutex directory (mkdir-atomic)
  *
  * Stale recovery is mtime-based with a 10-minute threshold: if the holder
  * crashed without releasing, the .lock/ directory's mtime stops advancing,
- * and a contender past the threshold steals it atomically. The protocol's
+ * and a contender past the threshold steals it atomically. The mtime also stops
+ * when a holder is alive but too busy to run its timer, so a holder that still
+ * runs keeps the lock, up to MAX_HOLD_MS. The protocol's
  * atomicity guarantee is the package's contract — see proper-lockfile's
  * README for the underlying analysis (the same approach used by npm itself).
  *
@@ -27,11 +29,22 @@
 
 import fs from 'fs';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import * as lockfile from 'proper-lockfile';
 
 export interface FileLockHandle {
   path: string;
   release: () => void;
+  record: string;
+  lost: boolean;
+}
+
+/** Another process has the lock now: stop, it does the rest. */
+export class LockLostError extends Error {
+  constructor() {
+    super('another process took over the lock');
+    this.name = 'LockLostError';
+  }
 }
 
 /**
@@ -42,7 +55,47 @@ export interface FileLockHandle {
  */
 const DEFAULT_STALE_MS = 10 * 60 * 1000;
 
-export function acquireFileLock(lockPath: string): FileLockHandle | null {
+/** Even a living holder loses the lock after this long without a sign of life: it hangs. */
+export const MAX_HOLD_MS = 4 * 60 * 60 * 1000;
+
+/** When a process started, or null if it doesn't run, or undefined if that can't be told. */
+export type ProcessStart = (pid: number) => number | null | undefined;
+
+const processStart: ProcessStart = pid => {
+  try {
+    process.kill(pid, 0);
+  } catch (err: any) {
+    if (err.code === 'ESRCH') return null;
+  }
+  try {
+    const text = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)],
+      { encoding: 'utf-8', timeout: 5000, env: { ...process.env, LC_ALL: 'C' }, windowsHide: true }).trim();
+    return Date.parse(text) || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** True when the recorded holder still runs and may keep a lock it was too busy to renew. */
+function holderKeepsLock(lockPath: string, startOf: ProcessStart): boolean {
+  let renewed: number, written: number, lines: string[];
+  try {
+    renewed = fs.statSync(`${lockPath}.lock`).mtimeMs;
+    written = fs.statSync(lockPath).mtimeMs;
+    lines = fs.readFileSync(lockPath, 'utf-8').split('\n');
+  } catch {
+    return false;
+  }
+  if (Date.now() - renewed < DEFAULT_STALE_MS) return false;   // proper-lockfile refuses by itself
+  const [pid, started, taken] = lines.map(Number);
+  if (!(pid > 0) || Date.now() - (taken || written) > MAX_HOLD_MS) return false;
+  const running = startOf(pid);
+  if (running === null) return false;
+  // PIDs get reused. Both times are rough (ps knows whole seconds, a busy Mac starts slowly).
+  return !(running && started) || Math.abs(running - started) < 60_000;
+}
+
+export function acquireFileLock(lockPath: string, startOf: ProcessStart = processStart): FileLockHandle | null {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
   // proper-lockfile expects the target path to exist. Touch it if missing —
@@ -53,28 +106,51 @@ export function acquireFileLock(lockPath: string): FileLockHandle | null {
     throw err;
   }
 
-  let release: () => void;
+  if (holderKeepsLock(lockPath, startOf)) return null;
+
+  const started = Math.round(Date.now() - process.uptime() * 1000);
+  const handle: FileLockHandle = {
+    path: lockPath, release: () => {}, lost: false, record: [process.pid, started, Date.now()].join('\n'),
+  };
   try {
-    release = lockfile.lockSync(lockPath, {
+    handle.release = lockfile.lockSync(lockPath, {
       realpath: false,
       retries: 0,
       stale: DEFAULT_STALE_MS,
+      onCompromised: () => { handle.lost = true; },   // the default throws from a timer
     });
   } catch (err: any) {
     if (err.code === 'ELOCKED') return null;
     throw err;
   }
 
-  // Hold acquired. Record our PID for diagnostics ("which process holds the
-  // lock right now?"). Best-effort — the mutex itself lives in .lock/.
+  // Hold acquired. Record who holds it. Best-effort — the mutex itself lives in .lock/.
   try {
-    fs.writeFileSync(lockPath, String(process.pid), 'utf-8');
+    fs.writeFileSync(lockPath, handle.record, 'utf-8');
   } catch {}
 
-  return { path: lockPath, release };
+  return handle;
+}
+
+/** The record names another holder, or the lock could not be renewed. */
+export function lockLost(handle: FileLockHandle): boolean {
+  if (!handle.lost) {
+    const holder = readLockHolder(handle.path);
+    handle.lost = holder !== null && holder !== process.pid;
+  }
+  return handle.lost;
+}
+
+/**
+ * For long loops: lets timers run, so that the lock is renewed, and throws LockLostError once it is lost.
+ */
+export async function breathe(handle?: FileLockHandle): Promise<void> {
+  await new Promise(resolve => setImmediate(resolve));
+  if (handle && lockLost(handle)) throw new LockLostError();
 }
 
 export function releaseFileLock(handle: FileLockHandle): void {
+  if (lockLost(handle)) return;   // both files belong to the new holder
   try { handle.release(); } catch {}
   // Clean up the diagnostic file. A subsequent acquirer will recreate it.
   try { fs.unlinkSync(handle.path); } catch {}
