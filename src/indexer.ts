@@ -5,7 +5,7 @@ import { parseConversation } from './parser.js';
 import { initEmbeddings, generateExchangeEmbedding } from './embeddings.js';
 import { getArchiveDir, getExcludedProjects, getConversationSourceDirs, findJsonlFiles, statIfExists } from './paths.js';
 import { SummaryBatch, shouldQueueForSummary } from './summary-sentinel.js';
-import { breathe } from './file-lock.js';
+import { breathe, LockLostError } from './file-lock.js';
 import { copyIfNewer } from './archive.js';
 import { indexFile } from './index-file.js';
 import { shouldSkipConversation } from './sync.js';
@@ -20,7 +20,7 @@ export async function indexConversations(
 ): Promise<void> {
   const db = initDatabase();
   const root = getArchiveDir();
-  const summaries = new SummaryBatch(root);
+  const summaries = new SummaryBatch(root, pause);
   const excluded = new Set(getExcludedProjects());
   let processed = 0, indexed = 0, skipped = 0;
   let loaded = false;
@@ -40,11 +40,11 @@ export async function indexConversations(
           const file = path.join(root, project, name);
           let change, exchanges;
           try {
-            change = copyIfNewer(path.join(base, name), file);
+            change = await copyIfNewer(path.join(base, name), file, pause);
             const needsIndex = change !== 'same' || !known.has(file) || fs.existsSync(file + '.pending');
             const needsSummary = !noSummaries && !summaries.stopped &&
               shouldQueueForSummary(file.replace(/\.jsonl$/, '-summary.txt'));
-            if ((!needsIndex && !needsSummary) || shouldSkipConversation(file, true)) continue;
+            if ((!needsIndex && !needsSummary) || await shouldSkipConversation(file, true, pause)) continue;
             exchanges = await parseConversation(file, project, file);
             if (needsSummary) {
               pending.push(summaries.write(file, exchanges).then(() => {}).catch(error => {
@@ -54,6 +54,7 @@ export async function indexConversations(
             }
             if (!needsIndex) continue;
           } catch (error) {
+            if (error instanceof LockLostError) throw error;
             console.error('Skipped', file, error);
             continue;
           }
@@ -61,7 +62,7 @@ export async function indexConversations(
             await initEmbeddings();
             loaded = true;
           }
-          const counts = await indexFile(db, file, exchanges, change === 'append', generateExchangeEmbedding);
+          const counts = await indexFile(db, file, exchanges, change === 'append', generateExchangeEmbedding, pause);
           skipped += counts.skipped;
           indexed += counts.indexed;
           processed++;

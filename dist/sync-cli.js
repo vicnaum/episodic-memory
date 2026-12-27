@@ -204,10 +204,11 @@ console.log('Syncing conversations...');
 console.log(`Sources: ${sourceDirs.join(', ')}`);
 console.log(`Destination: ${destDir}\n`);
 async function syncAll() {
-    const batch = new SummaryBatch(destDir);
+    const pause = () => breathe(syncLock);
+    const batch = new SummaryBatch(destDir, pause);
     const totals = { copied: 0, skipped: 0, indexed: 0, summarized: 0, errors: [], sourcesWithSummaryWork: 0, totalNeedingSummaries: 0 };
     for (const sourceDir of sourceDirs) {
-        const result = await syncConversations(sourceDir, destDir, { ...syncOptions, summaryLimit, batch, pause: () => breathe(syncLock) });
+        const result = await syncConversations(sourceDir, destDir, { ...syncOptions, summaryLimit, batch, pause });
         totals.copied += result.copied;
         totals.skipped += result.skipped;
         totals.indexed += result.indexed;

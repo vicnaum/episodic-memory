@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { createHash } from 'crypto';
+import { breathe } from './file-lock.js';
 export const ERROR_MARKER = '__ERRORED__';
 export function formatErrorSentinel(error) {
     return ERROR_MARKER + '\n' + new Date().toISOString() + '\n' + String(error) + '\n';
@@ -55,11 +56,13 @@ function publish(file, value) {
 // CLI writers hold the sync lock. Identical texts can still be in the same parallel batch.
 export class SummaryBatch {
     root;
+    pause;
     stopped = false;
     calls = 0;
     running = new Map();
-    constructor(root) {
+    constructor(root, pause = breathe) {
         this.root = root;
+        this.pause = pause;
     }
     /** A transcript that must not be summarized: not looked at again until it changes. */
     exclude(source) {
@@ -104,6 +107,7 @@ export class SummaryBatch {
                         throw new Error('Invalid summary');
                 }
                 catch (error) {
+                    await this.pause(); // the model took time: write only while the lock is still ours
                     if (stopsSummaryBatch(error))
                         this.stopped = true;
                     else {
@@ -117,6 +121,7 @@ export class SummaryBatch {
                 finally {
                     this.running.delete(hash);
                 }
+                await this.pause();
                 fs.mkdirSync(path.dirname(cache), { recursive: true });
                 publish(cache, text);
             }

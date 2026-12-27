@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import readline from 'readline';
 import { StringDecoder } from 'string_decoder';
 import { SUMMARIZER_CONTEXT_MARKER } from './constants.js';
 import { getExcludedProjects, findJsonlFiles, statIfExists } from './paths.js';
 import { SummaryBatch, shouldQueueForSummary } from './summary-sentinel.js';
-import { breathe } from './file-lock.js';
+import { breathe, LockLostError } from './file-lock.js';
 import { getMaxMessageBytes } from './message-size.js';
 import { copyIfNewer } from './archive.js';
 const EXCLUSION_MARKERS = [
@@ -22,40 +23,45 @@ const MARKER_SCAN_CHUNK_BYTES = 1 << 20; // 1 MiB
  * Streaming confirms cleanliness at any size, and a real read error now
  * fails CLOSED (skip) rather than open.
  */
-export function shouldSkipConversation(filePath, clearPending = false) {
-    function excluded() {
-        if (clearPending && fs.existsSync(filePath + '.pending'))
-            fs.unlinkSync(filePath + '.pending');
-        return true;
-    }
-    const maxMarkerLen = Math.max(...EXCLUSION_MARKERS.map(m => m.length));
-    let fd;
+export async function shouldSkipConversation(filePath, clearPending = false, pause = () => breathe()) {
     try {
-        fd = fs.openSync(filePath, 'r');
+        const skip = await hasExclusionMarker(filePath, pause);
+        if (skip && clearPending && fs.existsSync(filePath + '.pending'))
+            fs.unlinkSync(filePath + '.pending');
+        return skip;
+    }
+    catch (error) {
+        if (error instanceof LockLostError)
+            throw error;
+        return true; // fail closed (#152)
+    }
+}
+/** Throws when the file can't be read: that says nothing about the marker. */
+async function hasExclusionMarker(filePath, pause) {
+    const maxMarkerLen = Math.max(...EXCLUSION_MARKERS.map(m => m.length));
+    const fd = fs.openSync(filePath, 'r');
+    try {
         const buf = Buffer.allocUnsafe(MARKER_SCAN_CHUNK_BYTES);
         const decoder = new StringDecoder('utf8');
         let carry = '';
         let bytesRead;
+        let chunks = 0;
         while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
             const window = carry + decoder.write(buf.subarray(0, bytesRead));
-            if (EXCLUSION_MARKERS.some(marker => window.includes(marker))) {
-                return excluded();
-            }
+            if (EXCLUSION_MARKERS.some(marker => window.includes(marker)))
+                return true;
             carry = window.slice(Math.max(0, window.length - (maxMarkerLen - 1)));
+            if (++chunks % 16 === 0)
+                await pause();
         }
         const tail = carry + decoder.end();
-        return EXCLUSION_MARKERS.some(marker => tail.includes(marker)) && excluded();
-    }
-    catch {
-        return true; // fail closed (#152)
+        return EXCLUSION_MARKERS.some(marker => tail.includes(marker));
     }
     finally {
-        if (fd !== undefined) {
-            try {
-                fs.closeSync(fd);
-            }
-            catch { }
+        try {
+            fs.closeSync(fd);
         }
+        catch { }
     }
 }
 /**
@@ -67,10 +73,10 @@ export function shouldSkipConversation(filePath, clearPending = false) {
  * messages *yet* (a session that just started) is skipped this run and picked
  * up on a later sync once it has content, since its mtime keeps advancing.
  */
-function hasConversationContent(filePath) {
+async function hasConversationContent(filePath) {
     try {
-        const content = fs.readFileSync(filePath, 'utf-8');
-        for (const line of content.split('\n')) {
+        // Line by line: the first message is near the start, however long the file is.
+        for await (const line of readline.createInterface({ input: fs.createReadStream(filePath), crlfDelay: Infinity })) {
             if (!line.trim())
                 continue;
             try {
@@ -174,18 +180,18 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
             try {
                 // Skip message-less transcripts (summarizer-spawned stubs, sessions
                 // that haven't produced content yet) before they enter the archive.
-                if (!fs.existsSync(destFile) && !hasConversationContent(srcFile)) {
+                if (!fs.existsSync(destFile) && !(await hasConversationContent(srcFile))) {
                     result.skipped++;
                     continue;
                 }
-                const change = copyIfNewer(srcFile, destFile);
+                const change = await copyIfNewer(srcFile, destFile, pause);
                 if (change !== 'same')
                     result.copied++;
                 else
                     result.skipped++;
                 const needsIndex = !options.skipIndex && (change !== 'same' || fs.existsSync(destFile + '.pending'));
                 const needsSummary = !options.skipSummaries && shouldQueueForSummary(destFile.replace(/\.jsonl$/, '-summary.txt'));
-                if (needsIndex && shouldSkipConversation(destFile, true))
+                if (needsIndex && await shouldSkipConversation(destFile, true, pause))
                     continue;
                 if (needsIndex)
                     filesToIndex.set(destFile, change === 'append');
@@ -193,6 +199,8 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                     filesToSummarize.push(destFile);
             }
             catch (error) {
+                if (error instanceof LockLostError)
+                    throw error;
                 result.errors.push({
                     file: srcFile,
                     error: error instanceof Error ? error.message : String(error)
@@ -236,11 +244,13 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                 try {
                     const project = path.relative(destDir, file).split(path.sep)[0];
                     const exchanges = await parseConversation(file, project, file);
-                    const counts = await indexFile(db, file, exchanges, append, generateExchangeEmbedding);
+                    const counts = await indexFile(db, file, exchanges, append, generateExchangeEmbedding, pause);
                     oversizeSkipped += counts.skipped;
                     result.indexed++;
                 }
                 catch (error) {
+                    if (error instanceof LockLostError)
+                        throw error;
                     result.errors.push({
                         file,
                         error: error instanceof Error ? error.message : String(error)
@@ -256,7 +266,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
     // Generate summaries for files that need them
     if (!options.skipSummaries && filesToSummarize.length > 0) {
         const { parseConversation } = await import('./parser.js');
-        const batch = options.batch ?? new SummaryBatch(destDir);
+        const batch = options.batch ?? new SummaryBatch(destDir, pause);
         const stopAfter = batch.calls + (options.summaryLimit ?? 10);
         for (const file of filesToSummarize) {
             if (batch.stopped || batch.calls >= stopAfter)
@@ -264,7 +274,7 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
             await pause();
             try {
                 // Looked for only here, not for the whole backlog in every sync, and remembered.
-                if (!filesToIndex.has(file) && shouldSkipConversation(file)) {
+                if (!filesToIndex.has(file) && await hasExclusionMarker(file, pause)) {
                     batch.exclude(file);
                     continue;
                 }
@@ -274,6 +284,8 @@ export async function syncConversations(sourceDir, destDir, options = {}) {
                     result.summarized++;
             }
             catch (error) {
+                if (error instanceof LockLostError)
+                    throw error;
                 result.errors.push({ file, error: 'Summary generation failed: ' + String(error) });
             }
         }

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, chmodSync, utimesSync } from 'fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, chmodSync, renameSync, utimesSync } from 'fs';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { pathToFileURL } from 'url';
@@ -223,11 +223,34 @@ describe('file-lock — a holder too busy to renew its lock', () => {
   it('a holder that lost the lock stops at the next pause and leaves the files of the new holder', async () => {
     const handle = acquireFileLock(lockPath)!;
     await breathe(handle);
+    renameSync(`${lockPath}.lock`, `${lockPath}.old`);
+    mkdirSync(`${lockPath}.lock`);
     writeFileSync(lockPath, String(PID));
     await expect(breathe(handle)).rejects.toThrow(LockLostError);
     releaseFileLock(handle);
     expect(readLockHolder(lockPath)).toBe(PID);
     expect(existsSync(`${lockPath}.lock`)).toBe(true);
+  });
+
+  it.each([['after a release', true], ['without one', false]])('a process that lost the lock leaves the new holder alone when it exits, %s', async (_name, release) => {
+    const { spawnSync } = await import('child_process');
+    const run = (steal: boolean) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'fs';
+      import { acquireFileLock, releaseFileLock } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist', 'file-lock.js')).href)};
+      const lock = ${JSON.stringify(lockPath)};
+      const handle = acquireFileLock(lock);
+      if (${steal}) {
+        fs.renameSync(lock + '.lock', lock + '.old');
+        fs.mkdirSync(lock + '.lock');
+        fs.writeFileSync(lock, '${PID}');
+      }
+      if (${release}) releaseFileLock(handle);
+    `], { encoding: 'utf-8' });
+    expect(run(false).stderr).toBe('');
+    expect(existsSync(`${lockPath}.lock`)).toBe(false);   // its own lock is removed as before
+    expect(run(true).stderr).toBe('');
+    expect(existsSync(`${lockPath}.lock`)).toBe(true);
+    expect(readLockHolder(lockPath)).toBe(PID);
   });
 
   it('a lock that cannot be renewed is noticed without a crash', async () => {

@@ -29,7 +29,7 @@
 export interface FileLockHandle {
     path: string;
     release: () => void;
-    record: string;
+    inode?: number;
     lost: boolean;
 }
 /** Another process has the lock now: stop, it does the rest. */
@@ -41,7 +41,7 @@ export declare const MAX_HOLD_MS: number;
 /** When a process started, or null if it doesn't run, or undefined if that can't be told. */
 export type ProcessStart = (pid: number) => number | null | undefined;
 export declare function acquireFileLock(lockPath: string, startOf?: ProcessStart): FileLockHandle | null;
-/** The record names another holder, or the lock could not be renewed. */
+/** The lock directory is gone or another process's, or could not be renewed. */
 export declare function lockLost(handle: FileLockHandle): boolean;
 /**
  * For long loops: lets timers run, so that the lock is renewed, and throws LockLostError once it is lost.

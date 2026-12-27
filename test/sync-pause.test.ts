@@ -2,6 +2,15 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+const { embed, summarize } = vi.hoisted(() => ({
+  embed: vi.fn(async () => new Array(384).fill(0.1) as number[]),
+  summarize: vi.fn(async () => 'a summary'),
+}));
+vi.mock('../src/embeddings.js', () => ({ initEmbeddings: async () => {}, generateExchangeEmbedding: embed }));
+vi.mock('../src/summarizer.js', async () => ({
+  ...(await vi.importActual<object>('../src/summarizer.js')), summarizeConversation: summarize,
+}));
+import { initDatabase } from '../src/db.js';
 import { LockLostError } from '../src/file-lock.js';
 import { syncConversations } from '../src/sync.js';
 
@@ -43,6 +52,58 @@ it('stops between two files when the lock is lost', async () => {
   const pause = async () => { if (++calls === 3) throw new LockLostError(); };
   await expect(syncConversations(source, archive, { skipIndex: true, skipSummaries: true, pause })).rejects.toThrow(LockLostError);
   expect(fs.readdirSync(join(archive, 'p')).filter(f => f.endsWith('.jsonl'))).toHaveLength(2);
+});
+
+it.each(['index', 'summary'])('writes nothing when the lock was lost during a long %s step', async step => {
+  write('a');
+  let lost = false;
+  const pause = async () => { if (lost) throw new LockLostError(); };
+  const slow = step === 'index' ? embed : summarize;
+  slow.mockImplementationOnce(async () => { lost = true; return step === 'index' ? new Array(384).fill(0.1) : 'a summary'; });
+  process.env.EPISODIC_MEMORY_DB_PATH = join(root, 'db.sqlite');
+  try {
+    await expect(syncConversations(source, archive, { pause, skipIndex: step !== 'index', skipSummaries: step === 'index' }))
+      .rejects.toThrow(LockLostError);
+    expect(slow).toHaveBeenCalled();
+    if (step === 'index') {
+      const db = initDatabase();
+      expect(db.prepare('SELECT count(*) n FROM exchanges').get()).toEqual({ n: 0 });
+      db.close();
+      expect(fs.existsSync(join(archive, 'p', 'a.jsonl.pending'))).toBe(true);   // the next sync does it
+    } else {
+      expect(fs.readdirSync(join(archive, 'p')).filter(f => f.includes('summary'))).toEqual([]);
+    }
+  } finally {
+    delete process.env.EPISODIC_MEMORY_DB_PATH;
+  }
+});
+
+it('pauses inside large files too, and a lost lock leaves the archive as it was', async () => {
+  write('big', 'x'.repeat(40 << 20));
+  const quiet = { skipIndex: true, skipSummaries: true };
+  await syncConversations(source, archive, quiet);
+  const file = join(source, 'p', 'big.jsonl');
+  fs.appendFileSync(file, '{}\n');
+  const before = fs.statSync(join(archive, 'p', 'big.jsonl')).size;
+  let calls = 0;
+  const pause = async () => { if (++calls === 3) throw new LockLostError(); };
+  await expect(syncConversations(source, archive, { ...quiet, pause })).rejects.toThrow(LockLostError);
+  expect(fs.statSync(join(archive, 'p', 'big.jsonl')).size).toBe(before);
+  expect(fs.readdirSync(join(archive, 'p')).filter(f => f.includes('.tmp.'))).toEqual([]);
+});
+
+it('a transcript that could not be read is tried again, not excluded for good', async () => {
+  write('a');
+  const quiet = { skipIndex: true, summaryLimit: 1 };
+  await syncConversations(source, archive, { ...quiet, summaryLimit: 0 });
+  const open = fs.openSync;
+  const broken = vi.spyOn(fs, 'openSync').mockImplementation(((file: any, ...rest: any[]) => {
+    if (String(file).endsWith('.jsonl')) throw Object.assign(new Error('EIO: read failed'), { code: 'EIO' });
+    return (open as any)(file, ...rest);
+  }) as any);
+  expect((await syncConversations(source, archive, quiet)).errors).toHaveLength(1);
+  broken.mockRestore();
+  expect((await syncConversations(source, archive, quiet)).summarized).toBe(1);
 });
 
 it('reads neither the summary backlog nor excluded transcripts again when nothing changed', async () => {

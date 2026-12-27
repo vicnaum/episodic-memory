@@ -97,16 +97,21 @@ export function acquireFileLock(lockPath, startOf = processStart) {
     if (holderKeepsLock(lockPath, startOf))
         return null;
     const started = Math.round(Date.now() - process.uptime() * 1000);
-    const handle = {
-        path: lockPath, release: () => { }, lost: false, record: [process.pid, started, Date.now()].join('\n'),
-    };
+    const handle = { path: lockPath, release: () => { }, lost: false };
     try {
         handle.release = lockfile.lockSync(lockPath, {
             realpath: false,
             retries: 0,
             stale: DEFAULT_STALE_MS,
             onCompromised: () => { handle.lost = true; }, // the default throws from a timer
+            // The library removes the directory on release and once more when the process exits, without asking
+            // whose it is by then. Until the lock is ours it removes a stale one, which is fine.
+            fs: { ...fs, rmdirSync: (dir) => {
+                    if (handle.inode === undefined || !lockLost(handle))
+                        fs.rmdirSync(dir);
+                } },
         });
+        handle.inode = fs.statSync(`${lockPath}.lock`).ino;
     }
     catch (err) {
         if (err.code === 'ELOCKED')
@@ -115,16 +120,20 @@ export function acquireFileLock(lockPath, startOf = processStart) {
     }
     // Hold acquired. Record who holds it. Best-effort — the mutex itself lives in .lock/.
     try {
-        fs.writeFileSync(lockPath, handle.record, 'utf-8');
+        fs.writeFileSync(lockPath, [process.pid, started, Date.now()].join('\n'), 'utf-8');
     }
     catch { }
     return handle;
 }
-/** The record names another holder, or the lock could not be renewed. */
+/** The lock directory is gone or another process's, or could not be renewed. */
 export function lockLost(handle) {
     if (!handle.lost) {
-        const holder = readLockHolder(handle.path);
-        handle.lost = holder !== null && holder !== process.pid;
+        try {
+            handle.lost = fs.statSync(`${handle.path}.lock`).ino !== handle.inode;
+        }
+        catch (err) {
+            handle.lost = err.code === 'ENOENT';
+        }
     }
     return handle.lost;
 }
@@ -139,13 +148,13 @@ export async function breathe(handle) {
 export function releaseFileLock(handle) {
     if (lockLost(handle))
         return; // both files belong to the new holder
-    try {
-        handle.release();
-    }
-    catch { }
-    // Clean up the diagnostic file. A subsequent acquirer will recreate it.
+    // The record first, while the lock is still ours: right after the release it can be the next holder's.
     try {
         fs.unlinkSync(handle.path);
+    }
+    catch { }
+    try {
+        handle.release();
     }
     catch { }
 }
