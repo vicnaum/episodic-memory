@@ -1,6 +1,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { buildSummarizerQueryOptions, getApiEnv, shouldSkipReentrantSync } from '../src/summarizer.js';
 
+delete process.env.EPISODIC_MEMORY_API_MODEL;   // the default is tested here, not this machine's setting
+
 it('uses an isolated Haiku query without session history, tools or plugins', () => {
   const options = buildSummarizerQueryOptions();
   expect(options).toMatchObject({

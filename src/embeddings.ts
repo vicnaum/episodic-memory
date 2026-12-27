@@ -1,4 +1,5 @@
 import type { FeatureExtractionPipeline } from '@huggingface/transformers';
+import { START_CHARS, exchangeText, continuationPieces } from './pieces.js';
 
 /**
  * Embedding model configuration.
@@ -117,8 +118,9 @@ export async function generateEmbedding(text: string): Promise<number[]> {
 
   // Truncate text to avoid token limits (512 tokens max for bge-small).
   // Empirically, retrieval quality is best at the 2000-char truncation limit;
-  // longer inputs degrade mean-pooled embeddings.
-  const truncated = text.substring(0, 2000);
+  // longer inputs degrade mean-pooled embeddings. Text past the limit is
+  // covered by continuation pieces (see src/pieces.ts), not by a longer input.
+  const truncated = text.substring(0, START_CHARS);
 
   const output = await embeddingPipeline!(truncated, {
     pooling: 'mean',
@@ -147,17 +149,39 @@ export async function generateQueryEmbedding(query: string): Promise<number[]> {
   return generateEmbedding(withQueryPrefix(query));
 }
 
+/**
+ * The start vector of an exchange: user question, assistant answer and tools
+ * used, cut at START_CHARS. This is the one vector per exchange stored in
+ * vec_exchanges. Use generateExchangeEmbeddings to cover the whole exchange.
+ */
 export async function generateExchangeEmbedding(
   userMessage: string,
   assistantMessage: string,
   toolNames?: string[]
 ): Promise<number[]> {
-  // Combine user question, assistant answer, and tools used for better searchability
-  let combined = `User: ${userMessage}\n\nAssistant: ${assistantMessage}`;
+  return generateEmbedding(exchangeText(userMessage, assistantMessage, toolNames));
+}
 
-  if (toolNames && toolNames.length > 0) {
-    combined += `\n\nTools: ${toolNames.join(', ')}`;
+/**
+ * All vectors of an exchange: the start vector first, then one vector per
+ * continuation piece (none for exchanges that fit in the start piece). With
+ * `startOnly` just the start vector itself, for a text whose pieces are stored.
+ * Pieces are embedded one at a time, like everything else here: the q8 model
+ * quantizes activations per input tensor, so batching would make a vector
+ * depend on its batch neighbours.
+ */
+export async function generateExchangeEmbeddings(
+  userMessage: string,
+  assistantMessage: string,
+  toolNames?: string[],
+  startOnly = false
+): Promise<number[] | number[][]> {
+  const text = exchangeText(userMessage, assistantMessage, toolNames);
+  const start = await generateEmbedding(text);
+  if (startOnly) return start;
+  const vectors = [start];
+  for (const piece of continuationPieces(text)) {
+    vectors.push(await generateEmbedding(piece));
   }
-
-  return generateEmbedding(combined);
+  return vectors;
 }

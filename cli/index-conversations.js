@@ -55,6 +55,8 @@ COMMANDS:
   --verify       Check index health
   --repair       Fix detected issues
   --compact      Shrink an older database: drop stored tool inputs/results, group copies
+  --upgrade-search  Make an older database searchable to the end of long texts and by keywords.
+                 Takes hours for a large one; can be stopped and started again, syncs go on
   --rebuild      Delete DB and re-index everything (requires confirmation)
 
 OPTIONS:
@@ -133,6 +135,10 @@ async function main() {
 
       case '--compact':
         await runScript('compact', args);
+        break;
+
+      case '--upgrade-search':
+        await runScript('upgrade-search', args);
         break;
 
       case '--rebuild':

@@ -9,7 +9,7 @@ import { ConversationExchange } from '../src/types.js';
 
 vi.mock('../src/embeddings.js', () => ({
   initEmbeddings: vi.fn(async () => {}),
-  generateExchangeEmbedding: vi.fn(async () => new Array(384).fill(0.1))
+  generateExchangeEmbeddings: vi.fn(async () => new Array(384).fill(0.1))
 }));
 
 vi.mock('../src/summarizer.js', () => ({

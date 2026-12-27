@@ -3,6 +3,7 @@ import { initDatabase, textHash } from './db.js';
 import { initEmbeddings, generateQueryEmbedding } from './embeddings.js';
 import { SearchResult, ConversationExchange, MultiConceptResult } from './types.js';
 import { isErroredSentinel } from './summary-sentinel.js';
+import { ftsQuery, keywordsComplete, searchIndexOn } from './search-index.js';
 import fs from 'fs';
 import readline from 'readline';
 
@@ -177,7 +178,7 @@ function validateISODate(dateStr: string, paramName: string): void {
 }
 
 type Candidate = { id: string; hash: string; archive_path: string; timestamp: string; is_sidechain: number;
-  distance: number };
+  distance: number };  // NULL when it was found by its words
 type Group = { best: Candidate; members: Map<string, Candidate> };
 
 const CANDIDATE_COLUMNS = `e.id, e.archive_path, e.timestamp, e.is_sidechain,
@@ -213,14 +214,143 @@ function newest(members: Iterable<Candidate>): Candidate {
     b.age - a.age)[0].row;
 }
 
+type Filter = { sql: string; params: unknown[] };
+
+const score = (row: Candidate) => row.distance + row.is_sidechain * SIDECHAIN_DISTANCE_PENALTY;
+
+/** Where vectors are searched, and how their rows lead to exchanges (e). */
+const VECTORS = {
+  start: { table: 'vec_exchanges', from: 'vec_exchanges AS vec CROSS JOIN exchanges AS e ON e.id = vec.id',
+    fromExchange: 'exchanges AS e CROSS JOIN vec_exchanges AS vec ON vec.id = e.id' },
+  piece: { table: 'vec_text_pieces', from: `vec_text_pieces AS vec CROSS JOIN text_pieces AS p ON p.piece_id = vec.rowid
+      CROSS JOIN search_texts AS t ON t.key = p.text_key CROSS JOIN exchanges AS e ON e.text_hash = t.text_hash`,
+    fromExchange: `exchanges AS e CROSS JOIN search_texts AS t ON t.text_hash = e.text_hash
+      CROSS JOIN text_pieces AS p ON p.text_key = t.key CROSS JOIN vec_text_pieces AS vec ON vec.rowid = p.piece_id` },
+};
+
+/**
+ * The `limit` texts nearest to the query in one vector table, nearest first. vec0 applies KNN before the
+ * WHERE clause, copies of a text are neighbours of equal distance, and a long text has many pieces. So
+ * fetch more until enough different texts are left, or everything was seen.
+ */
+function nearest(db: Database.Database, source: typeof VECTORS.start, vector: Buffer, limit: number,
+  filter: Filter, few: boolean): Group[] {
+  // Measures every row that passes the filters.
+  const exact = (from: string) => collect(db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, vec_distance_L2(vec.embedding, ?) AS distance
+    FROM ${from}
+    WHERE 1 ${filter.sql}
+    ORDER BY (distance + e.is_sidechain * ?) ASC
+  `).iterate(vector, ...filter.params, SIDECHAIN_DISTANCE_PENALTY) as Iterable<Candidate>, limit);
+  if (few) return exact(source.fromExchange);
+
+  const stmt = db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, vec.distance
+    FROM ${source.from}
+    WHERE vec.embedding MATCH ?
+      AND k = ?
+      ${filter.sql}
+    ORDER BY (vec.distance + e.is_sidechain * ?) ASC
+  `);
+  const { total } = db.prepare(`SELECT count(*) AS total FROM ${source.table}_rowids`).get() as { total: number };
+  for (let k = Math.min(Math.max(limit * 5, 50), MAX_K); ; k = Math.min(k * 4, MAX_K)) {
+    const groups = new Map<string, Group>();
+    for (const row of stmt.all(vector, k, ...filter.params, SIDECHAIN_DISTANCE_PENALTY)) addTo(groups, row as Candidate);
+    if (groups.size >= limit || k >= total) return [...groups.values()].slice(0, limit);
+    // The nearest 4096 are nearly all copies or outside the filters: measure every vector instead.
+    if (k === MAX_K) return exact(source.from);
+  }
+}
+
+/** Both groups are of the same text: the better place decides its rank. */
+function join(a: Group | undefined, b: Group): Group {
+  if (!a) return b;
+  const [best, other] = score(a.best) <= score(b.best) ? [a, b] : [b, a];
+  return { best: best.best, members: new Map([...other.members, ...best.members]) };
+}
+
+/**
+ * Texts by meaning. Searches the start vectors and the continuation pieces (src/pieces.ts); a text counts
+ * with its nearest piece, so a match deep inside a long exchange counts as much as one at its start.
+ */
+function byMeaning(db: Database.Database, vector: Buffer, limit: number, filter: Filter): Group[] {
+  const few = filter.params.length > 0 && (db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM exchanges AS e
+    WHERE 1 ${filter.sql} LIMIT ${FEW + 1})`).get(...filter.params) as { n: number }).n <= FEW;
+  const groups = new Map<string, Group>();
+  for (const source of searchIndexOn(db) ? [VECTORS.start, VECTORS.piece] : [VECTORS.start]) {
+    for (const group of nearest(db, source, vector, limit, filter, few)) {
+      groups.set(group.best.hash, join(groups.get(group.best.hash), group));
+    }
+  }
+  return [...groups.values()].sort((a, b) => score(a.best) - score(b.best)).slice(0, limit);
+}
+
+/**
+ * Texts by keyword relevance (BM25 over the full user + assistant text, English stemming). Any query word
+ * may match; rare words weigh more. Main-thread exchanges come before sidechains, as in text mode: a
+ * subagent's opening prompt is a dense list of the words it was sent to look for, so it otherwise
+ * outranks the conversation where the work happened.
+ */
+function byKeywords(db: Database.Database, query: string, limit: number, filter: Filter): Group[] {
+  const match = ftsQuery(query);
+  if (!match) return [];
+  return collect(db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, NULL AS distance
+    FROM texts_fts
+    CROSS JOIN search_texts AS t ON t.key = texts_fts.rowid
+    CROSS JOIN exchanges AS e ON e.text_hash = t.text_hash
+    WHERE texts_fts MATCH ?
+      ${filter.sql}
+    ORDER BY e.is_sidechain ASC, bm25(texts_fts)
+  `).iterate(match, ...filter.params) as Iterable<Candidate>, limit);
+}
+
+/**
+ * Texts that contain every word of the query, in any order and either message, newest first.
+ * See #127 - whole-query contiguous substring matching returned empty for typical multi-word searches
+ * that are not verbatim phrases. Sidechain rows are de-ranked, not excluded (#128).
+ */
+function byExactText(db: Database.Database, query: string, limit: number, filter: Filter): Group[] {
+  const { sql, params } = buildTextMatchClause(query);
+  return collect(db.prepare(`
+    SELECT ${CANDIDATE_COLUMNS}, NULL AS distance
+    FROM exchanges AS e
+    WHERE ${sql}
+      ${filter.sql}
+    ORDER BY e.is_sidechain ASC, e.timestamp DESC
+  `).iterate(...params, ...filter.params) as Iterable<Candidate>, limit);
+}
+
+/** Rank constant of reciprocal rank fusion; 60 is the usual value. */
+const RRF_K = 60;
+
+/**
+ * Weight of the keyword ranking in 'both' mode, relative to the semantic
+ * ranking (1). Keyword matching is noisier on the long, word-heavy queries
+ * agents write, so it counts half.
+ */
+const KEYWORD_WEIGHT = 0.5;
+
+/**
+ * Merge rankings by reciprocal rank fusion: an item scores the sum of
+ * weight / (RRF_K + rank) over the lists it appears in. It needs no common
+ * score scale, so a vector distance and a BM25 score can be combined.
+ */
+export function fuseRankings(rankings: string[][], weights: number[] = rankings.map(() => 1)): string[] {
+  const scores = new Map<string, number>();
+  rankings.forEach((ranking, j) => {
+    ranking.forEach((id, i) => scores.set(id, (scores.get(id) ?? 0) + weights[j] / (RRF_K + i + 1)));
+  });
+  return [...scores.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+
 export async function searchConversations(
   query: string,
   options: SearchOptions = {},
   everyCopy = false // all places of each text, for matching several concepts within one conversation
 ): Promise<SearchResult[]> {
   const { limit = 10, mode = 'both', after, before } = options;
-  const includeSidechains = options.include_sidechains !== false;
-  const sidechainClause = includeSidechains ? '' : 'AND e.is_sidechain = 0';
+  const sidechainClause = options.include_sidechains !== false ? '' : 'AND e.is_sidechain = 0';
 
   // Validate date parameters
   if (after) validateISODate(after, '--after');
@@ -228,68 +358,37 @@ export async function searchConversations(
 
   const db = initDatabase();
   const { sql: filterClause, params: filterParams } = buildSearchFilters(options);
+  const filter = { sql: `${sidechainClause} ${filterClause}`, params: filterParams };
   const results: any[] = [];
 
   try {
     let found: Group[] = [];
 
     if (mode === 'vector' || mode === 'both') {
-      // vec0 applies KNN before the WHERE clause, and copies of one text are neighbours of equal
-      // distance. So fetch more until enough different texts are left, or everything was seen.
       await initEmbeddings();
       const vector = Buffer.from(new Float32Array(await generateQueryEmbedding(query)).buffer);
-      const stmt = db.prepare(`
-        SELECT ${CANDIDATE_COLUMNS}, vec.distance
-        FROM vec_exchanges AS vec
-        JOIN exchanges AS e ON vec.id = e.id
-        WHERE vec.embedding MATCH ?
-          AND k = ?
-          ${sidechainClause}
-          ${filterClause}
-        ORDER BY (vec.distance + e.is_sidechain * ?) ASC
-      `);
-      const { total } = db.prepare('SELECT count(*) AS total FROM vec_exchanges_rowids').get() as { total: number };
-      // Measures every row that passes the filters. `from` says which table leads.
-      const exact = (from: string) => collect(db.prepare(`
-        SELECT ${CANDIDATE_COLUMNS}, vec_distance_L2(vec.embedding, ?) AS distance
-        FROM ${from} ON e.id = vec.id
-        WHERE 1 ${sidechainClause} ${filterClause}
-        ORDER BY (distance + e.is_sidechain * ?) ASC
-      `).iterate(vector, ...filterParams, SIDECHAIN_DISTANCE_PENALTY) as Iterable<Candidate>, limit);
-      const few = filterClause !== '' && (db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM exchanges AS e
-        WHERE 1 ${sidechainClause} ${filterClause} LIMIT ${FEW + 1})`).get(...filterParams) as { n: number }).n <= FEW;
-      if (few) found = exact('exchanges AS e CROSS JOIN vec_exchanges AS vec');
-      else for (let k = Math.min(Math.max(limit * 5, 50), MAX_K); ; k = Math.min(k * 4, MAX_K)) {
-        const groups = new Map<string, Group>();
-        for (const row of stmt.all(vector, k, ...filterParams, SIDECHAIN_DISTANCE_PENALTY)) {
-          addTo(groups, row as Candidate);
+      if (mode === 'both' && keywordsComplete(db)) {
+        // Longer lists than asked for: the merge can lift a text that ranks low in one and high in the other.
+        const depth = Math.max(limit * 5, 50);
+        const lists = [byMeaning(db, vector, depth, filter), byKeywords(db, query, depth, filter)];
+        // The list by meaning comes last, for its distances.
+        const all = new Map<string, Group>();
+        for (const group of [...lists[1], ...lists[0]]) {
+          const other = all.get(group.best.hash);
+          all.set(group.best.hash, other
+            ? { best: group.best, members: new Map([...other.members, ...group.members]) } : group);
         }
-        found = [...groups.values()].slice(0, limit);
-        if (groups.size >= limit || k >= total) break;
-        if (k < MAX_K) continue;
-        // The nearest 4096 are nearly all copies or outside the filters: measure every vector instead.
-        found = exact('vec_exchanges AS vec CROSS JOIN exchanges AS e');
-        break;
+        found = fuseRankings(lists.map(list => list.map(group => group.best.hash)), [1, KEYWORD_WEIGHT])
+          .slice(0, limit).map(hash => all.get(hash)!);
+      } else {
+        found = byMeaning(db, vector, limit, filter);
       }
     }
 
-    if (mode === 'text' || mode === 'both') {
-      // Text search: AND of per-token LIKE patterns so multi-word queries match
-      // when every term appears somewhere in the exchange (any order, either field).
-      // See #127 — whole-query contiguous substring matching returned empty for
-      // typical multi-word searches that are not verbatim phrases. Sidechain rows
-      // are de-ranked (ordered after main-thread rows), not excluded (#128).
-      const { sql: textMatchSql, params: textMatchParams } = buildTextMatchClause(query);
-      const rows = db.prepare(`
-        SELECT ${CANDIDATE_COLUMNS}, 0 AS distance
-        FROM exchanges AS e
-        WHERE ${textMatchSql}
-          ${sidechainClause}
-          ${filterClause}
-        ORDER BY e.is_sidechain ASC, e.timestamp DESC
-      `).iterate(...textMatchParams, ...filterParams);
+    // Without a complete keyword index, 'both' adds the exact matches as it always did.
+    if (mode === 'text' || (mode === 'both' && !keywordsComplete(db))) {
       const seen = new Set(found.map(group => group.best.hash));
-      found.push(...collect(rows as Iterable<Candidate>, limit).filter(group => !seen.has(group.best.hash)));
+      found.push(...byExactText(db, query, limit, filter).filter(group => !seen.has(group.best.hash)));
     }
 
     const copies = db.prepare(`SELECT ${CANDIDATE_COLUMNS} FROM exchanges AS e
@@ -334,7 +433,8 @@ export async function searchConversations(
 
     return {
       exchange,
-      similarity: mode === 'text' ? undefined : l2DistanceToCosineSimilarity(row.distance),
+      // Found only by its words: no percentage rather than a made-up one.
+      similarity: row.distance == null ? undefined : l2DistanceToCosineSimilarity(row.distance),
       snippet,
       copies: row.copies,
       summary
@@ -396,7 +496,7 @@ export async function formatResults(results: Array<SearchResult & { summary?: st
     output += '\n';
 
     if (result.summary) {
-      output += `   ${result.summary.length > 400 ? result.summary.slice(0, 399) + '…' : result.summary}\n`;
+      output += `   ${result.summary.length > 1500 ? result.summary.slice(0, 1499) + '…' : result.summary}\n`;
     }
 
     // Show snippet

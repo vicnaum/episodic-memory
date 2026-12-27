@@ -8,8 +8,9 @@ import {
 } from './paths.js';
 import { shouldSkipReentrantSync } from './summarizer.js';
 import { initDatabase } from './db.js';
-import { generateExchangeEmbedding, initEmbeddings } from './embeddings.js';
-import { runMigrationBatch, countStale } from './embedding-migration.js';
+import { generateEmbedding, initEmbeddings } from './embeddings.js';
+import { countStale, hasPiecesPerExchange, runMigrationBatch, upgradeSearchIndex } from './embedding-migration.js';
+import { keywordsComplete, searchIndexOn } from './search-index.js';
 import { exportOpencodeSessions } from './opencode-sync.js';
 import { spawn } from 'child_process';
 import fs from 'fs';
@@ -258,29 +259,31 @@ async function syncAll() {
     }
   }
 
-  // After regular sync, do a batch of embedding migration if any rows are
-  // still on the old encoder. Lock-protected; if another process is already
-  // migrating, this is a no-op.
-  await runEmbeddingMigrationPhase();
+  // Then bring some exchanges up to date that are behind (old encoder, or stored by a process with an
+  // older version). Lock-protected; if another process is already at it, this is a no-op.
+  await runEmbeddingMigrationPhase(pause);
 }
 
+/** Pieces embedded per sync. */
 const MIGRATION_BATCH_SIZE = parseInt(process.env.EPISODIC_MEMORY_MIGRATION_BATCH || '500', 10);
 
-async function runEmbeddingMigrationPhase(): Promise<void> {
+async function runEmbeddingMigrationPhase(pause: () => Promise<void>): Promise<void> {
   const db = initDatabase();
   try {
+    // Never switched on here for a database that has no pieces at all: that is `index --upgrade-search`.
+    if (hasPiecesPerExchange(db) || (searchIndexOn(db) && !keywordsComplete(db))) {
+      await upgradeSearchIndex(db, getIndexDir(), pause);
+    }
     const stale = countStale(db);
     if (stale === 0) return;
 
-    console.error(`\nepisodic-memory: ${stale} exchange(s) on the old embedding model — migrating up to ${MIGRATION_BATCH_SIZE} this run`);
+    console.error(`\nepisodic-memory: ${stale} exchange(s) need newer search vectors - updating some of them now`);
     await initEmbeddings();
-    const indexDir = getIndexDir();
-    const done = await runMigrationBatch(db, indexDir, MIGRATION_BATCH_SIZE, generateExchangeEmbedding);
-    if (done > 0) {
-      const after = countStale(db);
-      console.error(`episodic-memory: re-embedded ${done} (${after} still stale; will resume on next sync)`);
-    }
+    const done = await runMigrationBatch(db, getIndexDir(), MIGRATION_BATCH_SIZE, generateEmbedding, pause);
+    console.error(done === null ? 'episodic-memory: another process is updating them'
+      : `episodic-memory: updated ${done}, ${countStale(db)} left for the next sync`);
   } catch (err) {
+    if (err instanceof LockLostError) throw err;
     console.error('episodic-memory: migration phase error:', err instanceof Error ? err.message : err);
   } finally {
     db.close();

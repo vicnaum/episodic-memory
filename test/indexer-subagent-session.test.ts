@@ -9,7 +9,7 @@ import { syncConversations } from '../src/sync.js';
 import { formatResults } from '../src/search.js';
 
 const embed = vi.hoisted(() => vi.fn(async () => new Array(384).fill(0.1)));
-vi.mock('../src/embeddings.js', () => ({ initEmbeddings: vi.fn(), generateExchangeEmbedding: embed }));
+vi.mock('../src/embeddings.js', () => ({ initEmbeddings: vi.fn(), generateExchangeEmbeddings: embed }));
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: vi.fn() }));
 
 let projects: string, archive: string, dbPath: string;
@@ -93,8 +93,8 @@ it.each(['sync','index'])('preserves diverging generations and retries failed %s
   expect(db.prepare('SELECT user_message FROM exchanges').pluck().all()).toEqual(['one']);
   db.close();
   const output = await formatResults([{exchange: {project:'p', timestamp:'2026-01-01',archivePath:join(dir,'a.jsonl')},
-    summary:'s'.repeat(501)} as any]);
-  expect(output).toContain('s'.repeat(399)+'…');
+    summary:'s'.repeat(1501)} as any]);
+  expect(output).toContain('s'.repeat(1499)+'…');
 });
 
 it('skips identical legacy archives with newer timestamps, and clears marker work', async () => {

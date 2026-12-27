@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { initDatabase } from './db.js';
 import { parseConversation } from './parser.js';
-import { initEmbeddings, generateExchangeEmbedding } from './embeddings.js';
+import { initEmbeddings, generateExchangeEmbeddings } from './embeddings.js';
 import { getArchiveDir, getExcludedProjects, getConversationSourceDirs, findJsonlFiles, statIfExists } from './paths.js';
 import { SummaryBatch, shouldQueueForSummary } from './summary-sentinel.js';
 import { breathe, LockLostError } from './file-lock.js';
@@ -62,7 +62,7 @@ export async function indexConversations(
             await initEmbeddings();
             loaded = true;
           }
-          const counts = await indexFile(db, file, exchanges, change === 'append', generateExchangeEmbedding, pause);
+          const counts = await indexFile(db, file, exchanges, change === 'append', generateExchangeEmbeddings, pause);
           skipped += counts.skipped;
           indexed += counts.indexed;
           processed++;

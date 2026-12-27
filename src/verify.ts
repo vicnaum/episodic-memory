@@ -131,7 +131,8 @@ export async function repairIndex(issues: VerificationResult): Promise<void> {
   // To avoid circular dependencies, we import the indexer functions dynamically
   const { initDatabase, insertExchange, deleteExchange } = await import('./db.js');
   const { parseConversation } = await import('./parser.js');
-  const { initEmbeddings, generateExchangeEmbedding } = await import('./embeddings.js');
+  const { initEmbeddings, generateExchangeEmbeddings } = await import('./embeddings.js');
+  const { embedExchange } = await import('./index-file.js');
   const { SummaryBatch } = await import('./summary-sentinel.js');
   const batch = new SummaryBatch(getArchiveDir());
 
@@ -175,13 +176,8 @@ export async function repairIndex(issues: VerificationResult): Promise<void> {
 
       // Index exchanges
       for (const exchange of exchanges) {
-        const toolNames = exchange.toolCalls?.map(tc => tc.toolName);
-        const embedding = await generateExchangeEmbedding(
-          exchange.userMessage,
-          exchange.assistantMessage,
-          toolNames
-        );
-        insertExchange(db, exchange, embedding, toolNames);
+        const { vectors, names } = await embedExchange(db, exchange, generateExchangeEmbeddings);
+        insertExchange(db, exchange, vectors, names);
       }
 
       console.log(`  Indexed ${exchanges.length} exchanges`);

@@ -4,6 +4,8 @@ import { summarizeConversation, formatConversationText } from '../src/summarizer
 import type { ConversationExchange } from '../src/types.js';
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: vi.fn() }));
 
+delete process.env.EPISODIC_MEMORY_API_MODEL;   // the default is tested here, not this machine's setting
+
 it.each(['claude','codex'])('one bounded %s query even for huge histories', async harness => {
   const rows = Array.from({length: 100}, (_, i) => ({
     harness, sessionId: 'original', userMessage: 'task-' + i + '-' + 'u'.repeat(5000),

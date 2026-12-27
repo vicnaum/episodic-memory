@@ -5,7 +5,7 @@
  */
 
 import { initDatabase, insertExchange } from '../src/db.js';
-import { initEmbeddings, generateExchangeEmbedding } from '../src/embeddings.js';
+import { initEmbeddings, generateExchangeEmbeddings } from '../src/embeddings.js';
 import { parseConversationFile } from '../src/parser.js';
 import { suppressConsole } from './test-utils.js';
 
@@ -29,7 +29,7 @@ export async function indexTestFiles(filePaths: string[]): Promise<void> {
       }
 
       for (const exchange of exchanges) {
-        const embedding = await generateExchangeEmbedding(
+        const embedding = await generateExchangeEmbeddings(
           exchange.userMessage,
           exchange.assistantMessage
         );

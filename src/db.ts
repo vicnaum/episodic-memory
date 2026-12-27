@@ -5,7 +5,10 @@ import fs from 'fs';
 import { createHash } from 'crypto';
 import * as sqliteVec from 'sqlite-vec';
 import { getDbPath } from './paths.js';
-import { EMBEDDING_VERSION } from './embedding-migration.js';
+import { EMBEDDING_VERSION, START_ONLY_EMBEDDING_VERSION } from './embedding-migration.js';
+import { exchangeText, needsContinuationPieces } from './pieces.js';
+import { addPieces, addText, createSearchTables, dropUnusedText, hasPieces, markKeywordsComplete, searchIndexOn, vectorBlob }
+  from './search-index.js';
 
 /** The same text in forked, resumed or copied sessions has the same hash; search shows it once. */
 export function textHash(user: string, assistant: string): string {
@@ -223,16 +226,49 @@ export function initDatabase(): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_tool_exchange ON tool_calls(exchange_id)
   `);
 
+  // Only a new database gets the piece and keyword index here. Filling it for an existing one takes
+  // long, so that waits for `index --upgrade-search`: opening a database must stay cheap.
+  if (!searchIndexOn(db) && !db.prepare('SELECT 1 FROM exchanges LIMIT 1').get()) {
+    createSearchTables(db);
+    markKeywordsComplete(db);
+  }
+
   return db;
 }
 
+/**
+ * Store an exchange with its search index entries.
+ *
+ * `embeddings` is what generateExchangeEmbeddings returns: the start vector and one vector per
+ * continuation piece, or only the start vector. The latter is complete when the text is short or already
+ * has its pieces (from a copy of this exchange); otherwise the exchange is stamped
+ * START_ONLY_EMBEDDING_VERSION and the embedding migration adds the pieces later.
+ */
 export function insertExchange(
   db: Database.Database,
   exchange: ConversationExchange,
-  embedding: number[],
+  embeddings: number[] | number[][],
+  toolNames?: string[]
+): void {
+  // IMMEDIATE: it reads before it writes, and a read lock can't become a write lock while another process writes.
+  db.transaction(() => storeExchange(db, exchange, embeddings, toolNames)).immediate();
+}
+
+function storeExchange(
+  db: Database.Database,
+  exchange: ConversationExchange,
+  embeddings: number[] | number[][],
   toolNames?: string[]
 ): void {
   const now = Date.now();
+  const hash = textHash(exchange.userMessage, exchange.assistantMessage);
+  const startOnly = typeof embeddings[0] === 'number';
+  const [start, ...pieces] = startOnly ? [embeddings as number[]] : (embeddings as number[][]);
+  const indexOn = searchIndexOn(db);
+  const complete = indexOn && (!startOnly || hasPieces(db, hash) ||
+    !needsContinuationPieces(exchangeText(exchange.userMessage, exchange.assistantMessage, toolNames)));
+  const before = db.prepare('SELECT text_hash FROM exchanges WHERE id = ?')
+    .get(exchange.id) as { text_hash: string | null } | undefined;
 
   const stmt = db.prepare(`
     INSERT OR REPLACE INTO exchanges
@@ -265,8 +301,8 @@ export function insertExchange(
     exchange.thinkingLevel || null,
     exchange.thinkingDisabled ? 1 : 0,
     exchange.thinkingTriggers || null,
-    EMBEDDING_VERSION,
-    textHash(exchange.userMessage, exchange.assistantMessage)
+    complete ? EMBEDDING_VERSION : START_ONLY_EMBEDDING_VERSION,
+    hash
   );
 
   // Insert into vector table (delete first since virtual tables don't support REPLACE)
@@ -278,7 +314,12 @@ export function insertExchange(
     VALUES (?, ?)
   `);
 
-  vecStmt.run(exchange.id, Buffer.from(new Float32Array(embedding).buffer));
+  vecStmt.run(exchange.id, vectorBlob(start));
+
+  if (indexOn) {
+    addPieces(db, addText(db, hash, exchange.userMessage, exchange.assistantMessage), pieces);
+    if (before?.text_hash !== hash) dropUnusedText(db, before?.text_hash);
+  }
 
   // Insert tool calls if present
   if (exchange.toolCalls && exchange.toolCalls.length > 0) {
@@ -317,9 +358,12 @@ export function getFileLastIndexed(db: Database.Database, archivePath: string): 
 }
 
 export function deleteExchange(db: Database.Database, id: string): void {
-  // Delete from vector table
-  db.prepare(`DELETE FROM vec_exchanges WHERE id = ?`).run(id);
-
-  // Delete from main table
-  db.prepare(`DELETE FROM exchanges WHERE id = ?`).run(id);
+  db.transaction(() => {
+    const row = db.prepare('SELECT text_hash FROM exchanges WHERE id = ?')
+      .get(id) as { text_hash: string | null } | undefined;
+    db.prepare(`DELETE FROM vec_exchanges WHERE id = ?`).run(id);
+    db.prepare(`DELETE FROM exchanges WHERE id = ?`).run(id);
+    // Its pieces and keywords go with the last exchange that has this text.
+    if (searchIndexOn(db)) dropUnusedText(db, row?.text_hash);
+  }).immediate();
 }

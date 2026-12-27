@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { getDbPath } from './paths.js';
 import { initDatabase, VECTOR_TABLE } from './db.js';
+import { dropUnusedText, PIECE_VECTOR_TABLE, searchIndexOn } from './search-index.js';
 
 const BATCH = 5000;
 
@@ -49,28 +50,35 @@ function dropToolContents(db: Database.Database): number {
  * vec0 keeps a block as long as one vector is left in it, and every search reads all blocks. A database whose rows were
  * rewritten again and again can hold many times its vectors in nearly empty blocks. -> blocks saved
  */
-function rebuildVectors(db: Database.Database): number {
-  const blocks = () => (db.prepare('SELECT count(*) AS n FROM vec_exchanges_chunks').get() as { n: number }).n;
-  const rows = () => (db.prepare('SELECT count(*) AS n FROM vec_exchanges_rowids').get() as { n: number }).n;
-  const { size } = db.prepare('SELECT coalesce(max(size), 1024) AS size FROM vec_exchanges_chunks')
+function rebuildVectors(db: Database.Database, table: string, id: string, create: string): number {
+  const blocks = () => (db.prepare(`SELECT count(*) AS n FROM ${table}_chunks`).get() as { n: number }).n;
+  const rows = () => (db.prepare(`SELECT count(*) AS n FROM ${table}_rowids`).get() as { n: number }).n;
+  const { size } = db.prepare(`SELECT coalesce(max(size), 1024) AS size FROM ${table}_chunks`)
     .get() as { size: number };
   const [blocksBefore, rowsBefore] = [blocks(), rows()];
   if (blocksBefore <= Math.ceil(rowsBefore / size) + 1) return 0;
   db.transaction(() => {
-    db.exec(`CREATE TABLE vectors_copy AS SELECT id, embedding FROM vec_exchanges;
-      DROP TABLE vec_exchanges; ${VECTOR_TABLE};
-      INSERT INTO vec_exchanges (id, embedding) SELECT id, embedding FROM vectors_copy;
+    db.exec(`CREATE TABLE vectors_copy AS SELECT ${id} AS id, embedding FROM ${table};
+      DROP TABLE ${table}; ${create};
+      INSERT INTO ${table} (${id}, embedding) SELECT id, embedding FROM vectors_copy;
       DROP TABLE vectors_copy`);
     if (rows() !== rowsBefore) throw new Error('vectors got lost, nothing was changed');
   }).immediate();
   return blocksBefore - blocks();
 }
 
+/** Pieces and keywords of texts that no exchange has any more: an older version still running leaves them behind. */
+function dropUnusedTexts(db: Database.Database): void {
+  const unused = db.prepare(`SELECT text_hash FROM search_texts AS t
+    WHERE NOT EXISTS (SELECT 1 FROM exchanges WHERE text_hash = t.text_hash)`).pluck().all() as string[];
+  db.transaction(() => { for (const hash of unused) dropUnusedText(db, hash); }).immediate();
+}
+
 /**
  * One-time clean-up of an older database: removes stored tool inputs and results (they stay in the
  * archived transcripts), computes the text hash search groups copies by, packs the vectors, and gives the
  * space back.
- * Safe to repeat. The caller holds the sync lock.
+ * Safe to repeat. The caller holds the sync lock and the migration lock.
  */
 export function compactDatabase(): void {
   const file = getDbPath();
@@ -86,7 +94,11 @@ export function compactDatabase(): void {
     db.pragma('busy_timeout = 60000');
     const tools = dropToolContents(db);
     const hashed = fill(db);
-    const blocks = rebuildVectors(db);
+    let blocks = rebuildVectors(db, 'vec_exchanges', 'id', VECTOR_TABLE);
+    if (searchIndexOn(db)) {
+      dropUnusedTexts(db);
+      blocks += rebuildVectors(db, 'vec_text_pieces', 'rowid', PIECE_VECTOR_TABLE);
+    }
     db.exec('VACUUM');
     db.pragma('wal_checkpoint(TRUNCATE)');
     const check = db.pragma('quick_check', { simple: true });

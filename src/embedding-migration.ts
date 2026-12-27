@@ -1,23 +1,36 @@
 /**
  * Embedding migration.
  *
- * The encoder was upgraded from all-MiniLM-L6-v2 to bge-small-en-v1.5. Existing
- * databases have vec_exchanges rows produced by the old encoder. This module
- * provides the primitives for an incremental, lock-protected, resumable
- * background migration that re-embeds stale rows in batches during sync.
+ * Version history of the search index of an exchange:
+ *   0  start vector from all-MiniLM-L6-v2
+ *   1  start vector from bge-small-en-v1.5
+ *   2  plus keywords, and continuation pieces for text past the start piece (src/pieces.ts)
  *
- *   EMBEDDING_VERSION   — bumped any time the encoder pipeline changes
- *   acquire/release lock — file-based with PID-liveness fallback
- *   pickStaleBatch       — find rows whose embedding_version is behind
- *   recordReembedded     — atomic update of vec_exchanges + version bump
+ * Version 2 needs tables that an older database does not have, and hours of computing for a large one.
+ * So it is switched on by hand: `index --upgrade-search` (upgradeSearchIndex) creates the tables, adds
+ * every text to the keyword index, which needs no model, and then computes the missing pieces. It can be
+ * stopped at any time and goes on where it was. Once it is switched on, each sync also brings a few stale
+ * exchanges up to date, such as those that a process still running an older version has stored.
+ *
+ * The migration has a lock of its own and writes one text at a time, so searches and syncs go on meanwhile.
  */
 
 import path from 'path';
 import Database from 'better-sqlite3';
-import { acquireFileLock, releaseFileLock, FileLockHandle } from './file-lock.js';
+import { acquireFileLock, breathe, releaseFileLock, FileLockHandle } from './file-lock.js';
+import { exchangeText, continuationPieces, needsContinuationPieces } from './pieces.js';
+import { addPieces, addText, createSearchTables, hasPieces, keywordsComplete, markKeywordsComplete, searchIndexOn,
+  vectorBlob } from './search-index.js';
+import { textHash } from './db.js';
 
-/** Bump when anything in the embedding pipeline changes (model, dtype, prefix). */
-export const EMBEDDING_VERSION = 1;
+/** Bump when anything in the embedding pipeline changes (model, dtype, prefix, pieces). */
+export const EMBEDDING_VERSION = 2;
+
+/** Rows on this version have a current start vector, but their keywords or pieces may be missing. */
+export const START_ONLY_EMBEDDING_VERSION = 1;
+
+/** Embeds one piece of text (the start piece or a continuation piece). */
+export type PieceEmbedder = (text: string) => Promise<number[]>;
 
 /**
  * Lock primitives for the migration are the same as for sync (#97) and any
@@ -28,60 +41,40 @@ export type MigrationLockHandle = FileLockHandle;
 export const acquireMigrationLock = acquireFileLock;
 export const releaseMigrationLock = releaseFileLock;
 
+/** The version exchanges of this database are brought up to. */
+function targetVersion(db: Database.Database): number {
+  return searchIndexOn(db) ? EMBEDDING_VERSION : START_ONLY_EMBEDDING_VERSION;
+}
+
 export interface StaleRow {
   id: string;
   user_message: string;
   assistant_message: string;
   tools: string | null;
+  embedding_version: number;
 }
 
 /**
- * Return up to `limit` rows whose embedding_version is older than
- * EMBEDDING_VERSION, joined with their tool names so the caller can
- * reproduce the production exchange-text format.
+ * Return up to `limit` rows that are not up to date, with their tool names so
+ * the caller can reproduce the production exchange-text format.
  */
 export function pickStaleBatch(db: Database.Database, limit: number): StaleRow[] {
   return db.prepare(`
-    SELECT
-      e.id,
-      e.user_message,
-      e.assistant_message,
-      GROUP_CONCAT(DISTINCT tc.tool_name) AS tools
+    SELECT e.id, e.user_message, e.assistant_message, e.embedding_version,
+      (SELECT GROUP_CONCAT(DISTINCT tool_name) FROM tool_calls WHERE exchange_id = e.id) AS tools
     FROM exchanges e
-    LEFT JOIN tool_calls tc ON tc.exchange_id = e.id
     WHERE e.embedding_version < ?
-    GROUP BY e.id
     LIMIT ?
-  `).all(EMBEDDING_VERSION, limit) as StaleRow[];
+  `).all(targetVersion(db), limit) as StaleRow[];
 }
 
 /**
- * Replace a row's vec_exchanges embedding and stamp its embedding_version
- * atomically. Wrap each batch's calls in a single transaction at the caller
- * for durability; this function executes its statements in order without
- * starting its own transaction.
- */
-export function recordReembedded(
-  db: Database.Database,
-  id: string,
-  embedding: number[],
-): void {
-  db.prepare('DELETE FROM vec_exchanges WHERE id = ?').run(id);
-  db.prepare('INSERT INTO vec_exchanges (id, embedding) VALUES (?, ?)')
-    .run(id, Buffer.from(new Float32Array(embedding).buffer));
-  db.prepare('UPDATE exchanges SET embedding_version = ? WHERE id = ?')
-    .run(EMBEDDING_VERSION, id);
-}
-
-/**
- * Count rows whose embedding is older than the current version.
+ * Count rows that are not up to date.
  * Used to decide whether migration is needed and to report progress.
  */
 export function countStale(db: Database.Database): number {
-  const row = db.prepare(
-    'SELECT COUNT(*) AS c FROM exchanges WHERE embedding_version < ?'
-  ).get(EMBEDDING_VERSION) as { c: number };
-  return row.c;
+  return (db.prepare('SELECT COUNT(*) AS c FROM exchanges WHERE embedding_version < ?')
+    .get(targetVersion(db)) as { c: number }).c;
 }
 
 /** Path of the migration lock under the index directory. */
@@ -90,47 +83,149 @@ export function getMigrationLockPath(indexDir: string): string {
 }
 
 /**
- * Run a single migration batch: re-embed up to `batchSize` rows whose
- * embedding_version is behind. Lock-protected; exits silently if another
- * process holds the lock.
+ * The first form of version 2 kept pieces and keywords per exchange, in other tables. True when this
+ * database has them: there the index was switched on already, and `upgradeSearchIndex` takes the pieces over.
+ */
+export function hasPiecesPerExchange(db: Database.Database): boolean {
+  return db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exchange_pieces'`).get() !== undefined;
+}
+
+async function takeOverPieces(db: Database.Database, pause: () => Promise<void>): Promise<void> {
+  // Version 2 only: a row stored again since then has another text, and the pieces are of the old one.
+  const pick = db.prepare(`SELECT id, text_hash, user_message, assistant_message FROM exchanges
+    WHERE id > ? AND embedding_version = 2 AND id IN (SELECT exchange_id FROM exchange_pieces) ORDER BY id LIMIT 200`);
+  const vectors = db.prepare(`SELECT v.embedding FROM exchange_pieces p JOIN vec_pieces v ON v.rowid = p.piece_id
+    WHERE p.exchange_id = ? ORDER BY p.piece_index`).pluck();
+  for (let last = ''; ;) {
+    const rows = pick.all(last) as { id: string; text_hash: string; user_message: string; assistant_message: string }[];
+    if (rows.length === 0) break;
+    db.transaction(() => {
+      for (const row of rows) {
+        if (hasPieces(db, row.text_hash)) continue;
+        addPieces(db, addText(db, row.text_hash, row.user_message, row.assistant_message), vectors.all(row.id) as Buffer[]);
+      }
+    }).immediate();
+    last = rows[rows.length - 1].id;
+    await pause();
+  }
+  db.transaction(() => db.exec(`DROP TABLE vec_pieces; DROP TABLE exchange_pieces;
+    DROP TABLE IF EXISTS exchanges_fts; DROP TABLE IF EXISTS exchange_search_keys`)).immediate();
+}
+
+async function addAllKeywords(db: Database.Database, pause: () => Promise<void>): Promise<void> {
+  const pick = db.prepare(`SELECT rowid AS n, text_hash, user_message, assistant_message FROM exchanges
+    WHERE rowid > ? ORDER BY rowid LIMIT 200`);
+  for (let last = 0; ;) {
+    const rows = pick.all(last) as { n: number; text_hash: string | null; user_message: string; assistant_message: string }[];
+    if (rows.length === 0) break;
+    db.transaction(() => {
+      for (const { text_hash, user_message, assistant_message } of rows) {
+        if (text_hash) addText(db, text_hash, user_message, assistant_message);
+      }
+    }).immediate();
+    last = rows[rows.length - 1].n;
+    await pause();
+  }
+  markKeywordsComplete(db);
+}
+
+/** Store the hash of every exchange that has none yet; pieces and keywords are found through it. */
+async function addHashes(db: Database.Database, pause: () => Promise<void>): Promise<void> {
+  const pick = db.prepare('SELECT id, user_message, assistant_message FROM exchanges WHERE text_hash IS NULL LIMIT 500');
+  const store = db.prepare('UPDATE exchanges SET text_hash = ? WHERE id = ? AND text_hash IS NULL');
+  for (;;) {
+    const rows = pick.all() as { id: string; user_message: string; assistant_message: string }[];
+    if (rows.length === 0) return;
+    db.transaction(() => {
+      for (const row of rows) store.run(textHash(row.user_message, row.assistant_message), row.id);
+    }).immediate();
+    await pause();
+  }
+}
+
+/**
+ * Bring stale exchanges up to date until about `budget` pieces were embedded or nothing is left. A copy
+ * of a text that has its pieces costs nothing. Protected by the migration lock; does nothing if another
+ * process holds it. `pause` runs between two embeddings: it may throw to stop.
  *
- * Returns the number of rows re-embedded (0 if nothing to do or locked out).
+ * Returns the number of exchanges brought up to date, or null when locked out.
  */
 export async function runMigrationBatch(
   db: Database.Database,
   indexDir: string,
-  batchSize: number,
-  embedFn: (user: string, assistant: string, toolNames?: string[]) => Promise<number[]>,
-): Promise<number> {
-  const remaining = countStale(db);
-  if (remaining === 0) return 0;
-
-  const lockPath = getMigrationLockPath(indexDir);
-  const lock = acquireMigrationLock(lockPath);
-  if (!lock) {
-    console.error(`episodic-memory: another process is migrating embeddings (${remaining} rows still stale); skipping`);
-    return 0;
-  }
-
+  budget: number,
+  embedPiece: PieceEmbedder,
+  pause: () => Promise<void> = breathe,
+): Promise<number | null> {
+  if (countStale(db) === 0) return 0;
+  const lock = acquireMigrationLock(getMigrationLockPath(indexDir));
+  if (!lock) return null;
+  const rest = async () => { await pause(); await breathe(lock); };
   try {
-    const rows = pickStaleBatch(db, batchSize);
-    if (rows.length === 0) return 0;
+    const on = searchIndexOn(db);
+    const target = targetVersion(db);
+    if (on) await addHashes(db, rest);
 
-    console.error(`episodic-memory: re-embedding batch of ${rows.length} (${remaining} stale total)...`);
-
-    // Compute embeddings outside the transaction (async work),
-    // then write atomically (one transaction per batch for durability).
-    const embeddings: Array<{ id: string; vec: number[] }> = [];
-    for (const row of rows) {
-      const tools = row.tools ? row.tools.split(',') : undefined;
-      const vec = await embedFn(row.user_message, row.assistant_message, tools);
-      embeddings.push({ id: row.id, vec });
+    let done = 0;
+    for (let embedded = 0; embedded < budget;) {
+      const rows = pickStaleBatch(db, 50);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        if (embedded >= budget) break;
+        const { user_message: user, assistant_message: assistant } = row;
+        const text = exchangeText(user, assistant, row.tools ? row.tools.split(',') : undefined);
+        const hash = textHash(user, assistant);
+        // Computed outside the transaction, so nobody waits for it.
+        const embed = async (piece: string) => { embedded++; await rest(); return embedPiece(piece); };
+        const start = row.embedding_version < START_ONLY_EMBEDDING_VERSION ? await embed(text) : null;
+        const pieces: number[][] = [];
+        if (on && needsContinuationPieces(text) && !hasPieces(db, hash)) {
+          for (const piece of continuationPieces(text)) pieces.push(await embed(piece));
+        }
+        await rest();
+        done += db.transaction(() => {
+          // A sync may have replaced or removed the exchange meanwhile.
+          const now = db.prepare('SELECT user_message u, assistant_message a FROM exchanges WHERE id = ?')
+            .get(row.id) as { u: string; a: string } | undefined;
+          if (now?.u !== user || now.a !== assistant) return 0;
+          if (start) {
+            db.prepare('DELETE FROM vec_exchanges WHERE id = ?').run(row.id);
+            db.prepare('INSERT INTO vec_exchanges (id, embedding) VALUES (?, ?)').run(row.id, vectorBlob(start));
+          }
+          if (on) addPieces(db, addText(db, hash, user, assistant), pieces);
+          const self = db.prepare('UPDATE exchanges SET embedding_version = ? WHERE id = ? AND embedding_version < ?')
+            .run(target, row.id, target).changes;
+          return !on ? self : self + db.prepare(`UPDATE exchanges SET embedding_version = ?
+            WHERE text_hash = ? AND embedding_version = ?`).run(target, hash, START_ONLY_EMBEDDING_VERSION).changes;
+        }).immediate();
+      }
     }
-    const writeTx = db.transaction((items: typeof embeddings) => {
-      for (const item of items) recordReembedded(db, item.id, item.vec);
-    });
-    writeTx(embeddings);
-    return embeddings.length;
+    return done;
+  } finally {
+    releaseMigrationLock(lock);
+  }
+}
+
+/**
+ * Switch the piece and keyword index on for an existing database: create its tables, add all keywords, and
+ * take over pieces of the earlier form. Needs no model. Safe to repeat; an interrupted run is continued.
+ * Returns false when another process is at it.
+ */
+export async function upgradeSearchIndex(
+  db: Database.Database,
+  indexDir: string,
+  pause: () => Promise<void> = breathe,
+): Promise<boolean> {
+  if (keywordsComplete(db) && !hasPiecesPerExchange(db)) return true;
+  const lock = acquireMigrationLock(getMigrationLockPath(indexDir));
+  if (!lock) return false;
+  const rest = async () => { await pause(); await breathe(lock); };
+  try {
+    createSearchTables(db);
+    await addHashes(db, rest);
+    if (!keywordsComplete(db)) await addAllKeywords(db, rest);
+    if (hasPiecesPerExchange(db)) await takeOverPieces(db, rest);
+    return true;
   } finally {
     releaseMigrationLock(lock);
   }

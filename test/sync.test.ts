@@ -4,7 +4,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { syncConversations } from '../src/sync.js';
 vi.mock('../src/embeddings.js', () => ({
-  initEmbeddings: vi.fn(), generateExchangeEmbedding: vi.fn(async () => new Array(384).fill(0.1))
+  initEmbeddings: vi.fn(), generateExchangeEmbeddings: vi.fn(async () => new Array(384).fill(0.1))
 }));
 import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';

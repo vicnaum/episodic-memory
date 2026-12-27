@@ -15,7 +15,7 @@ vi.mock('../src/embeddings.js', () => ({
       'ERR_DLOPEN_FAILED: libvips-cpp.so.8.17.3: cannot open shared object file'
     )
   ),
-  generateExchangeEmbedding: vi.fn(),
+  generateExchangeEmbeddings: vi.fn(),
   generateQueryEmbedding: vi.fn(),
   generateEmbedding: vi.fn(),
   initEmbeddingsFailed: false,

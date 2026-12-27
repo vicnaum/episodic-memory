@@ -6,7 +6,7 @@ const { embed, summarize } = vi.hoisted(() => ({
   embed: vi.fn(async () => new Array(384).fill(0.1) as number[]),
   summarize: vi.fn(async () => 'a summary'),
 }));
-vi.mock('../src/embeddings.js', () => ({ initEmbeddings: async () => {}, generateExchangeEmbedding: embed }));
+vi.mock('../src/embeddings.js', () => ({ initEmbeddings: async () => {}, generateExchangeEmbeddings: embed }));
 vi.mock('../src/summarizer.js', async () => ({
   ...(await vi.importActual<object>('../src/summarizer.js')), summarizeConversation: summarize,
 }));
